@@ -55,7 +55,32 @@ def test_material_en_codes():
     assert get_material_en(1) == "zhongfei1"
     assert get_material_en(11) == "medium"
     assert get_material_en(13) == "houjian"
+    # 2026-12 现场新增料型
+    assert get_material_en(7) == "qingboliao"
     print("material en OK")
+
+
+def test_main_type_name_beats_conflicting_code():
+    """名称明确写了别的料型时，不能因为编码 7 命中就改写成轻薄料。
+
+    7 在旧字典里是剪料4；若现场剪料4 与轻薄料并存，按编码兜底会传错数据集。
+    """
+    from agent.yongfeng.scrap_dict import resolve_download_main_type
+
+    assert resolve_download_main_type("轻薄料", 7) == (7, "轻薄料", "qingboliao")
+    # 括号里带占比
+    assert resolve_download_main_type("轻薄料（100%）", 7) == (
+        7,
+        "轻薄料",
+        "qingboliao",
+    )
+    # 已知的非下载主料型：宁可不进料型包，也不能被编码带偏
+    assert resolve_download_main_type("剪料4", 7) is None
+    assert resolve_download_main_type("剪料1", 4) is None
+    assert resolve_download_main_type("破碎料Ⅲ", 3) is None
+    # 名字缺失时仍按编码识别
+    assert resolve_download_main_type(None, 7) == (7, "轻薄料", "qingboliao")
+    print("main type name/code priority OK")
 
 
 def test_folder_and_filename_match_convention():
@@ -162,6 +187,33 @@ def test_auto_pack_skips_multilabel(tmp_path: Path):
     print("auto pack classification plus typed instance/edge OK")
 
 
+def test_light_material_packs_and_corrects_image_names(tmp_path: Path):
+    day = tmp_path / "2026-12-07"
+    day.mkdir(parents=True)
+    image = day / "20261207_qingboliao_1_2_1.jpg"
+    image.write_bytes(b"light-jpg")
+    shares = _folder_shares(
+        {
+            "totalCheckResult": {
+                "deductionDetail": {
+                    "declaredSteelTypeName": "轻薄料",
+                    "declaredSteelTypeCode": 7,
+                }
+            }
+        }
+    )
+    zips = pack_day_datasets(day, [{"files": [image], "shares": shares}])
+    names = {p.name for p in zips}
+    assert "轻薄料_实例分割数据集.zip" in names
+    assert "轻薄料_边缘分割数据集.zip" in names
+    by_name = {p.name: p for p in zips}
+    with zipfile.ZipFile(by_name[f"{CLASSIFICATION_NAME}.zip"]) as zf:
+        assert zf.namelist() == ["images/20261207_qingboliao_1_2_1.jpg"]
+    with zipfile.ZipFile(by_name["轻薄料_实例分割数据集.zip"]) as zf:
+        assert zf.namelist() == ["images/20261207_qingboliao_1_2_1.jpg"]
+    print("light material typed pack + qingboliao filename OK")
+
+
 def test_multilabel_pack_uses_remaining_files(tmp_path: Path):
     day = tmp_path / "2026-09-01"
     truck = day / "鲁NG8388_重废1(85)、重废2(15)"
@@ -246,6 +298,22 @@ def test_folder_shares_use_uploaded_main_type_without_percent():
     assert _folder_shares(
         {"totalCheckResult": {"steelTypeRateList": [{"steelType": 1, "steelRate": 0.9}]}}
     ) == []
+    light = _folder_shares(
+        {
+            "totalCheckResult": {
+                "deductionDetail": {
+                    "declaredSteelTypeName": "轻薄料",
+                    "declaredSteelTypeCode": 7,
+                }
+            }
+        }
+    )
+    assert build_truck_folder_name("鲁Q768TM", light, "2026-12-07") == (
+        "2026-12-07_鲁Q768TM_轻薄料"
+    )
+    assert build_image_filename("2026-12-07", "1", 2, light, 1) == (
+        "20261207_qingboliao_1_2_1.jpg"
+    )
     print("uploaded main type naming OK")
 
 
@@ -304,7 +372,8 @@ def test_existing_image_matches_shifted_daily_index(tmp_path: Path):
     old.write_bytes(jpeg)
     dest = truck / "20260831_unknown_0_1_9_3.jpg"
     found = _existing_image(truck, dest, "1", 3)
-    assert found == old
+    assert found == dest
+    assert dest.is_file() and not old.exists()
     html = truck / "20260831_unknown_0_1_9_4.jpg"
     html.write_bytes(b"<html>nope</html>")
     assert _existing_image(truck, html, "1", 4) is None
@@ -554,6 +623,7 @@ if __name__ == "__main__":
     import tempfile
 
     test_material_en_codes()
+    test_main_type_name_beats_conflicting_code()
     test_folder_and_filename_match_convention()
     test_folder_shares_use_uploaded_main_type_without_percent()
     test_classify_pack_group_average_and_main()
@@ -563,6 +633,7 @@ if __name__ == "__main__":
         root = _P(td)
         test_zip_contains_only_images_folder(root / "zip")
         test_auto_pack_skips_multilabel(root / "auto")
+        test_light_material_packs_and_corrects_image_names(root / "light")
         test_multilabel_pack_uses_remaining_files(root / "ml")
         test_unique_truck_dir_renames_legacy_folder(root / "legacy")
         test_unique_truck_dir_prefers_plain_and_resumes_indexed(root / "plain")
