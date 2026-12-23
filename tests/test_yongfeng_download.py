@@ -387,13 +387,25 @@ def test_existing_image_matches_shifted_daily_index(tmp_path: Path):
     old.write_bytes(jpeg)
     dest = truck / "20260831_unknown_0_1_9_3.jpg"
     found = _existing_image(truck, dest, "1", 3)
-    assert found == dest
-    assert dest.is_file() and not old.exists()
+    assert found == old
+    assert old.is_file() and not dest.exists()
     html = truck / "20260831_unknown_0_1_9_4.jpg"
     html.write_bytes(b"<html>nope</html>")
     assert _existing_image(truck, html, "1", 4) is None
     assert not html.exists()
     print("existing image skip OK")
+
+
+def test_material_correction_retains_original_index_on_resume(tmp_path: Path):
+    old = tmp_path / "20261207_unknown_0_1_2_3.jpg"
+    old.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 8)
+    dest = tmp_path / "20261207_qingboliao_1_9_3.jpg"
+    corrected = tmp_path / "20261207_qingboliao_1_2_3.jpg"
+    assert _existing_image(tmp_path, dest, "1", 3) == corrected
+    assert corrected.is_file() and not old.exists() and not dest.exists()
+    # 再次重跑，平台已经见过的有效文件名也不能因排序变化而改变。
+    assert _existing_image(tmp_path, dest, "1", 3) == corrected
+    assert corrected.is_file() and not dest.exists()
 
 
 def test_parse_requested_dates_single_range_and_list():
