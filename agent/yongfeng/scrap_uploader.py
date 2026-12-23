@@ -44,16 +44,34 @@ import threading
 import time
 import zipfile
 import zlib
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
 import requests
 
+from agent.credentials import YONGFENG_UPLOAD, CredentialAuthError, credential_store
+from agent.task_control import TaskCancelled, check_cancelled, current_cancel_event
 from config.settings import YongfengDatasetUploadConfig, settings
 
 logger = logging.getLogger(__name__)
+
+def _sleep_cancelable(seconds: float) -> None:
+    """可响应取消信号的分段等待，避免长时间阻塞在退避/轮询 sleep 上。"""
+    end = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        check_cancelled()
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        cancel_ev = current_cancel_event()
+        step = min(0.25, remaining)
+        if cancel_ev is not None:
+            if cancel_ev.wait(timeout=step):
+                check_cancelled()
+        else:
+            time.sleep(step)
 
 # 本地打包命名（见 scrap_packager.py）
 CLASSIFICATION_ZIP_NAME = "废钢分类数据集.zip"
@@ -105,6 +123,32 @@ def _append_upload_log(root: Path, message: str) -> None:
         logger.warning("写入上传日志失败: %s", exc)
 
 
+def _read_records(record: Path) -> list[str]:
+    try:
+        return [line for line in record.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as exc:
+        raise YongfengRecordError(f"无法读取 {record}，已停止自动上传") from exc
+
+
+def _load_uploaded_names(datasets_dir: Path) -> set[str]:
+    record = datasets_dir / RECORD_FILE_NAME
+    names = set()
+    for line in _read_records(record):
+        # 兼容旧版只记录 zip 名称的行。
+        parts = line.split("\t")
+        name = parts[0].strip()
+        if (
+            not name.lower().endswith(".zip")
+            or len(parts) not in (1, 4)
+            or (len(parts) == 4 and not all(field.strip() for field in parts))
+        ):
+            raise YongfengRecordError(f"上传记录格式错误：{record}，请核对后再上传")
+        names.add(name)
+    return names
+
+
 def _record_success(zip_path: Path, dataset_name: str, job_id: Optional[int]) -> None:
     """把一次成功导入追加进 zip 所在 datasets/ 的 uploaded.txt。"""
     record = zip_path.parent / RECORD_FILE_NAME
@@ -127,44 +171,74 @@ def _record_success(zip_path: Path, dataset_name: str, job_id: Optional[int]) ->
 
 
 def _load_pending(datasets_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """读 upload_pending.txt → {zip文件名: {dataset_name, job_id, dataset_id}}。"""
+    """兼容旧版任务号、UNKNOWN 占位行，以及携带对象键和图片清单的记录。"""
     record = datasets_dir / PENDING_FILE_NAME
-    if not record.is_file():
-        return {}
     out: Dict[str, Dict[str, Any]] = {}
-    try:
-        for line in record.read_text(encoding="utf-8").splitlines():
-            parts = [p.strip() for p in line.split("\t")]
-            if not line.strip():
-                continue
-            if len(parts) < 3 or not parts[0]:
-                raise YongfengRecordError(f"待确认记录 {record} 格式无效，无法安全重传")
-            try:
-                job_id = int(parts[2].replace("任务", "").strip())
-            except ValueError as exc:
-                raise YongfengRecordError(f"待确认记录 {record} 缺少有效任务号，无法安全重传") from exc
-            dataset_id = None
-            if len(parts) >= 4 and parts[3].isdigit():
-                dataset_id = int(parts[3])
-            names = None
-            if len(parts) >= 8 and parts[7]:
-                try:
-                    names = json.loads(parts[7])
-                except ValueError as exc:
-                    raise YongfengRecordError(f"待确认记录 {record} 的图片清单无效") from exc
-                if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
-                    raise YongfengRecordError(f"待确认记录 {record} 的图片清单无效")
-            out[parts[0]] = {
-                "dataset_name": parts[1],
-                "job_id": job_id,
-                "dataset_id": dataset_id,
-                "object_key": parts[5] if len(parts) >= 6 else "",
-                "image_count": int(parts[6]) if len(parts) >= 7 and parts[6].isdigit() else None,
-                "image_names": names,
-            }
-    except OSError as exc:
-        raise YongfengRecordError(f"读取待确认记录 {record} 失败，停止上传以免重复: {exc}") from exc
+    for line in _read_records(record):
+        parts = [p.strip() for p in line.split("\t")]
+        try:
+            if not 3 <= len(parts) <= 8 or not parts[0].lower().endswith(".zip") or not parts[1]:
+                raise ValueError
+            if Path(parts[0]).name != parts[0]:
+                raise ValueError
+            job = parts[2].removeprefix("任务").strip()
+            job_id = 0 if job == "UNKNOWN" else int(job)
+            dataset_id = int(parts[3]) if len(parts) >= 4 and parts[3] else None
+            key = parts[5] if len(parts) >= 6 else ""
+            count = int(parts[6]) if len(parts) >= 7 and parts[6] else None
+            names = json.loads(parts[7]) if len(parts) >= 8 and parts[7] else None
+            if job_id < 0 or (dataset_id is not None and dataset_id <= 0):
+                raise ValueError
+            if count is not None and count <= 0:
+                raise ValueError
+            if names is not None and (
+                not isinstance(names, list) or not all(isinstance(name, str) and name for name in names)
+                or (count is not None and len(names) != count)
+            ):
+                raise ValueError
+            # 主干旧版本会先追加占位行，再为同一对象追加任务号。
+            previous = out.get(parts[0])
+            if previous and (
+                previous["job_id"] or not job_id or not key or key != previous["object_key"]
+                or dataset_id != previous["dataset_id"] or parts[1] != previous["dataset_name"]
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise YongfengRecordError(f"待确认记录 {record} 格式无效，无法安全重传") from exc
+        out[parts[0]] = {
+            "dataset_name": parts[1], "job_id": job_id, "dataset_id": dataset_id,
+            "object_key": key, "image_count": count, "image_names": names,
+        }
     return out
+
+
+def _update_pending(zip_path: Path, line: Optional[str]) -> None:
+    """在同目录原子替换，写失败时保留旧记录（尤其是 UNKNOWN）。"""
+    record = zip_path.parent / PENDING_FILE_NAME
+    lines = _read_records(record)
+    kept = [ln for ln in lines if ln.split("\t", 1)[0].strip() != zip_path.name]
+    if line is not None:
+        kept.append(line)
+    elif kept == lines:
+        return
+    temp = None
+    try:
+        if not kept:
+            record.unlink(missing_ok=True)
+            return
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=record.parent, delete=False
+        ) as f:
+            temp = Path(f.name)
+            f.write("\n".join(kept) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, record)
+    except OSError as exc:
+        raise YongfengRecordError(f"无法更新 {record}，已停止自动上传") from exc
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def _record_pending(
@@ -176,7 +250,7 @@ def _record_pending(
     image_count: Optional[int] = None,
     image_names: Optional[List[str]] = None,
 ) -> None:
-    """提交前先登记 key，收到任务号后追加一行，保留原行直到确认完成。"""
+    """提交前先登记 key，收到任务号后原子更新，写入失败时仍可按 key 核对。"""
     record = zip_path.parent / PENDING_FILE_NAME
     line = "\t".join(
         [
@@ -191,11 +265,8 @@ def _record_pending(
         ]
     )
     try:
-        with record.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except OSError as exc:
+        _update_pending(zip_path, line)
+    except YongfengRecordError as exc:
         stage = f"平台任务 {job_id} 已创建" if job_id else "尚未提交导入任务"
         raise YongfengRecordError(
             f"{stage}，无法写入待确认记录 {record}: {exc}"
@@ -203,22 +274,7 @@ def _record_pending(
 
 
 def _clear_pending_zip(zip_path: Path) -> None:
-    """从 upload_pending.txt 去掉该 zip 的行。"""
-    record = zip_path.parent / PENDING_FILE_NAME
-    if not record.is_file():
-        return
-    try:
-        lines = record.read_text(encoding="utf-8").splitlines()
-        kept = [ln for ln in lines if not ln.startswith(zip_path.name + "\t")]
-        if kept:
-            with tempfile.TemporaryDirectory(dir=record.parent, prefix=".upload-ledger-") as work:
-                replacement = Path(work) / record.name
-                replacement.write_text("\n".join(kept) + "\n", encoding="utf-8")
-                replacement.replace(record)
-        else:
-            record.unlink(missing_ok=True)
-    except OSError as exc:
-        raise YongfengRecordError(f"清理待确认记录 {record} 失败：{exc}") from exc
+    _update_pending(zip_path, None)
 
 
 def _incomplete_import(result: Dict[str, Any], expected: Optional[int]) -> str:
@@ -297,10 +353,14 @@ def _reconcile_pending(
     pending = _load_pending(datasets_dir)
     unresolved: Dict[str, str] = {}
     for zip_name, info in pending.items():
+        check_cancelled()
         job_id = info["job_id"]
         zip_path = datasets_dir / zip_name
         try:
             if not job_id:
+                if not info["object_key"] or not info["dataset_id"]:
+                    unresolved[zip_name] = "原任务号 UNKNOWN，缺少可核对的对象键，请先核对平台，未重传"
+                    continue
                 job_id = client.find_import_job_by_key(info["dataset_id"], info["object_key"])
                 if not job_id:
                     unresolved[zip_name] = "创建导入任务的结果仍待确认，本轮未重新创建任务"
@@ -316,6 +376,8 @@ def _reconcile_pending(
                 unresolved[zip_name] = reason
         except YongfengRecordError:
             raise
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:  # noqa: BLE001 查不到就留着下次再问
             logger.warning("重查待确认任务 %s 失败: %s", job_id, exc)
             unresolved[zip_name] = f"任务状态暂时无法确认，本轮未重新上传：{exc}"
@@ -328,6 +390,10 @@ class YongfengUploadError(Exception):
 
 class YongfengRecordError(YongfengUploadError):
     """无法可靠保存上传记录，不得自动重传。"""
+
+
+class _ImportAuthRejected(CredentialAuthError):
+    """创建请求明确被拒绝。只有这种鉴权失败才可撤回提交前的占位记录。"""
 
 
 class ImportCreationUnconfirmed(YongfengUploadError):
@@ -389,8 +455,20 @@ def _run_with_deadline(
 
     worker = threading.Thread(target=_worker, daemon=True, name=label)
     worker.start()
-    # +1 秒余量：让 fn 内部的墙钟回调先有机会触发
-    if not done.wait(timeout + 1.0):
+    # +1 秒余量：让 fn 内部的墙钟回调先有机会触发；同时监听外层取消事件
+    deadline = time.monotonic() + timeout + 1.0
+    outer_cancel = current_cancel_event()
+    while not done.is_set():
+        if outer_cancel is not None and outer_cancel.is_set():
+            if abort is not None:
+                abort.set()
+            done.wait(1.0)
+            check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        done.wait(min(0.25, remaining))
+    if not done.is_set():
         if abort is not None:
             abort.set()
         # 再等一小会，让 Callback / socket 超时把工作线程收掉
@@ -571,22 +649,46 @@ class AthenaClient:
     """赛信金睛视觉AI开发平台 API 客户端（含 MinIO 直传与导入任务）。"""
 
     def __init__(self, cfg: Optional[YongfengDatasetUploadConfig] = None):
-        self.cfg = cfg or settings.yongfeng_upload
+        cfg = cfg or settings.yongfeng_upload
+        rec = credential_store.get_effective(YONGFENG_UPLOAD)
+        if rec is not None:
+            cfg = replace(cfg, username=rec.username, password=rec.password)
+        self.cfg = cfg
         self._session = requests.Session()
         self._token: str = ""
+
+    def sync_credentials(self, username: str, password: str) -> None:
+        if self.cfg.username != username or self.cfg.password != password:
+            self.cfg = replace(self.cfg, username=username, password=password)
+            self._token = ""
+
+    def close(self) -> None:
+        sess = getattr(self, "_session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     # ---------- 基础请求 ----------
 
     def login(self) -> str:
         url = f"{self.cfg.base_url}/api/auth/login/"
         last_exc: Optional[BaseException] = None
+        login_timeout = (min(5.0, float(self.cfg.login_timeout)), float(self.cfg.login_timeout))
         for attempt in range(1, 7):
+            check_cancelled()
             try:
                 resp = self._session.post(
                     url,
                     json={"username": self.cfg.username, "password": self.cfg.password},
-                    timeout=self.cfg.login_timeout,
+                    timeout=login_timeout,
                 )
+                if resp.status_code in (401, 403):
+                    raise CredentialAuthError(
+                        YONGFENG_UPLOAD,
+                        f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
+                    )
                 if resp.status_code in (502, 503, 504):
                     raise requests.HTTPError(
                         f"{resp.status_code} Server Error", response=resp
@@ -594,13 +696,18 @@ class AthenaClient:
                 resp.raise_for_status()
                 body = resp.json()
                 if body.get("code") != 0:
-                    raise YongfengUploadError(f"平台登录失败: {body.get('message')}")
+                    raise CredentialAuthError(
+                        YONGFENG_UPLOAD,
+                        f"平台登录失败: {body.get('message')}",
+                    )
                 token = (body.get("data") or {}).get("access") or ""
                 if not token:
                     raise YongfengUploadError("平台登录响应缺少 access token")
                 self._token = token
                 logger.info("金睛平台登录成功（%s）", self.cfg.username)
                 return token
+            except (CredentialAuthError, TaskCancelled):
+                raise
             except (requests.HTTPError, requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -612,7 +719,7 @@ class AthenaClient:
                 logger.warning(
                     "平台登录暂不可用（%s），%.0fs 后重试 %d/6", exc, wait, attempt
                 )
-                time.sleep(wait)
+                _sleep_cancelable(wait)
         raise YongfengUploadError(f"平台登录多次重试仍失败: {last_exc}")
 
     def _headers(self) -> Dict[str, str]:
@@ -636,7 +743,9 @@ class AthenaClient:
         url = f"{self.cfg.base_url}/api/{path.lstrip('/')}"
         auth_retried = False
         last_exc: Optional[BaseException] = None
+        req_timeout = (min(5.0, float(self.cfg.request_timeout)), float(self.cfg.request_timeout))
         for attempt in range(1, 8):
+            check_cancelled()
             try:
                 resp = self._session.request(
                     method,
@@ -644,13 +753,22 @@ class AthenaClient:
                     params=params,
                     json=payload,
                     headers=self._headers(),
-                    timeout=self.cfg.request_timeout,
+                    timeout=req_timeout,
+                    allow_redirects=retry_network,
                 )
-                if resp.status_code == 401 and not auth_retried:
-                    logger.info("平台 token 过期，重新登录")
-                    self._token = ""
-                    auth_retried = True
-                    continue
+                if resp.status_code in (401, 403):
+                    if resp.status_code == 401 and retry_network and not auth_retried:
+                        logger.info("平台 token 过期，重新登录")
+                        self._token = ""
+                        auth_retried = True
+                        continue
+                    error = CredentialAuthError if retry_network else _ImportAuthRejected
+                    raise error(
+                        YONGFENG_UPLOAD,
+                        f"金睛平台请求被拒绝 (HTTP {resp.status_code})，登录凭证已失效",
+                    )
+                if not retry_network and 300 <= resp.status_code < 400:
+                    raise ImportCreationUnconfirmed("创建任务收到重定向，未重复提交")
                 if resp.status_code in (502, 503, 504):
                     raise requests.HTTPError(
                         f"{resp.status_code} Server Error for url: {resp.url}",
@@ -658,7 +776,7 @@ class AthenaClient:
                     )
                 resp.raise_for_status()
                 body = resp.json()
-                if not isinstance(body, dict):
+                if not isinstance(body, dict) or body.get("code") is None:
                     raise ValueError(f"平台接口 {path} 返回格式错误")
                 if body.get("code") != 0:
                     raise YongfengUploadError(
@@ -683,7 +801,7 @@ class AthenaClient:
                     wait,
                     attempt,
                 )
-                time.sleep(wait)
+                _sleep_cancelable(wait)
         raise YongfengUploadError(f"平台接口 {path} 多次重试仍失败: {last_exc}")
 
     # ---------- 业务步骤 ----------
@@ -814,11 +932,14 @@ class AthenaClient:
         timeout = float(self.cfg.upload_timeout)
         deadline = time.monotonic() + timeout
         abort = threading.Event()
+        outer_cancel = current_cancel_event()
         # HTTP 读超时压到监督上限附近，避免主线程已超时后台还卡 30 分钟
         read_timeout = max(30.0, min(float(self.cfg.minio_timeout), timeout + 30.0))
 
         def _upload() -> None:
             def _guard(_bytes_sent: int) -> None:
+                if outer_cancel is not None and outer_cancel.is_set():
+                    raise TaskCancelled("任务已由用户停止")
                 if abort.is_set() or time.monotonic() > deadline:
                     raise YongfengUploadError(
                         f"zip 直传超过 {timeout:.0f} 秒，终止该上传（先传其他，最后统一重试）"
@@ -874,6 +995,8 @@ class AthenaClient:
             for attempt in range(3):
                 try:
                     job_id = self.find_import_job_by_key(dataset_id, key)
+                except (CredentialAuthError, TaskCancelled):
+                    raise
                 except Exception as lookup_error:
                     logger.warning("查询原导入任务失败: %s", lookup_error)
                     break
@@ -881,7 +1004,7 @@ class AthenaClient:
                     logger.info("已找回导入任务 %s，本次沿用原任务", job_id)
                     return job_id
                 if attempt < 2:
-                    time.sleep(min(1, self.cfg.job_poll_interval))
+                    _sleep_cancelable(min(1, self.cfg.job_poll_interval))
             raise ImportCreationUnconfirmed(
                 f"创建导入任务的结果待确认（{exc}），已保留记录，本轮未重复提交"
             ) from exc
@@ -899,6 +1022,7 @@ class AthenaClient:
         """轮询导入任务直到结束：1 等待，2 运行，3 成功。"""
         last: Dict[str, Any] = {}
         for _ in range(self.cfg.job_poll_max_attempts):
+            check_cancelled()
             last = self.get_job_status(job_id)
             status = last.get("status")
             if status == 3:
@@ -907,7 +1031,7 @@ class AthenaClient:
                 raise YongfengUploadError(
                     f"导入任务 {job_id} 失败（status={status}，info={last.get('info')}）"
                 )
-            time.sleep(self.cfg.job_poll_interval)
+            _sleep_cancelable(self.cfg.job_poll_interval)
         raise YongfengUploadError(f"导入任务 {job_id} 等待超时（>{self.cfg.job_poll_max_attempts} 次轮询）")
 
 
@@ -930,6 +1054,7 @@ def _dataset_id_for_name(client: AthenaClient, dataset_name: str) -> Optional[in
 
 def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
     """核对目标入口，只提交尚未存在的图片，等待导入完成。"""
+    check_cancelled()
     item = UploadItem(zip=str(plan.zip_path), dataset_name=plan.dataset_name)
     zip_path = plan.zip_path
     try:
@@ -968,6 +1093,7 @@ def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
             upload_path = Path(folder) / zip_path.name
             with zipfile.ZipFile(upload_path, "w", compression=zipfile.ZIP_DEFLATED) as delta:
                 for member in missing.values():
+                    check_cancelled()
                     with archive.open(member) as src, delta.open(member.filename, "w", force_zip64=True) as dst:
                         shutil.copyfileobj(src, dst)
             logger.info("%s 已有 %s 张，仅补传 %s 张", zip_path.name, len(images) - len(missing), len(missing))
@@ -990,6 +1116,7 @@ def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
     if running_job:
         raise EntryBusyError(running_job)
     # 请求结果可能丢失。先记下对象 key，即使进程中断也能查同一个任务。
+    check_cancelled()
     _record_pending(zip_path, plan.dataset_name, 0, dataset_id, key, count, names)
     try:
         job_id = client.create_import_job(dataset_id, key)
@@ -997,8 +1124,10 @@ def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
         item.status = "failed"
         item.message = str(exc)
         return item
-    except (requests.HTTPError, YongfengUploadError):
+    except (requests.HTTPError, YongfengUploadError, _ImportAuthRejected):
         _clear_pending_zip(zip_path)
+        raise
+    except (CredentialAuthError, TaskCancelled):
         raise
     except Exception as exc:  # 响应未知时保留 key，并且不重新提交
         item.status = "failed"
@@ -1008,6 +1137,8 @@ def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
     _record_pending(zip_path, plan.dataset_name, job_id, dataset_id, key, count, names)
     try:
         result = client.wait_job(job_id)
+    except (CredentialAuthError, TaskCancelled):
+        raise
     except Exception as exc:  # noqa: BLE001 导入未确认完成，保留 pending + job_id
         item.status = "failed"
         item.message = str(exc)
@@ -1021,6 +1152,8 @@ def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
         return item
     try:
         visible = _platform_image_names(client, dataset_id, zip_path, names)
+    except (CredentialAuthError, TaskCancelled):
+        raise
     except Exception as exc:  # 查询失败不能清除已提交任务的记录。
         item.status = "failed"
         item.message = f"任务 {job_id} 已结束，图片核对失败，保留待确认记录：{exc}"
@@ -1050,10 +1183,15 @@ def upload_day_zips(
 
     blocked_datasets：入口名 → 未完成任务 id（跨日期共享）。
     """
-    client = client or AthenaClient()
+    check_cancelled()
+    if client is None:
+        with closing(AthenaClient()) as owned:
+            return upload_day_zips(day_dir, owned, blocked_datasets, deferred)
     blocked = blocked_datasets if blocked_datasets is not None else {}
     deferred = deferred if deferred is not None else []
     datasets_dir = day_dir / "datasets"
+    # 成功记录只做完整性检查。即使 ZIP 同名，也必须去平台核对实际图片。
+    _load_uploaded_names(datasets_dir)
     plans = plan_day_zips(datasets_dir)
     # 上一轮超时未确认的任务：先问平台，成功则补记 uploaded.txt
     unresolved = _reconcile_pending(client, datasets_dir)
@@ -1065,6 +1203,7 @@ def upload_day_zips(
         blocked.setdefault(dataset_name, 0)
     items: List[UploadItem] = []
     for plan in plans:
+        check_cancelled()
         if plan.skip:
             items.append(
                 UploadItem(
@@ -1136,6 +1275,8 @@ def upload_day_zips(
             items.append(UploadItem(zip=str(plan.zip_path), dataset_name=plan.dataset_name,
                                     status="failed", message=str(exc)))
             continue
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:  # noqa: BLE001 首轮失败先暂存，最后统一重试
             logger.warning("上传 %s 首轮失败: %s", plan.zip_path.name, exc)
             items.append(
@@ -1212,8 +1353,19 @@ def _retry_deferred(
     """
     retry_items: List[UploadItem] = []
     for pend in deferred:
+        check_cancelled()
+        folder = pend.plan.zip_path.parent
+        _load_uploaded_names(folder)
+        current = _load_pending(folder)
         item = UploadItem(zip=str(pend.plan.zip_path), dataset_name=pend.plan.dataset_name)
         try:
+            if any(
+                (name == pend.plan.zip_path.name or row["dataset_name"] == item.dataset_name)
+                and not (pend.own_job and name == pend.plan.zip_path.name
+                         and row["job_id"] == pend.blocking_job_id)
+                for name, row in current.items()
+            ):
+                uncertain_targets.add(item.dataset_name)
             if item.dataset_name in uncertain_targets:
                 item.status = "failed"
                 item.message = "同入口的导入结果仍待确认，本轮未重新提交"
@@ -1224,7 +1376,7 @@ def _retry_deferred(
                 status = result.get("status")
                 if status == 3 and pend.own_job:
                     item.job_id = pend.blocking_job_id
-                    pending = _load_pending(pend.plan.zip_path.parent).get(pend.plan.zip_path.name) or {}
+                    pending = current.get(pend.plan.zip_path.name) or {}
                     problem = _incomplete_import(result, pending.get("image_count"))
                     if not problem:
                         problem = (
@@ -1279,6 +1431,8 @@ def _retry_deferred(
             item.status = "failed"
             item.message = f"重试仍失败：{exc}（未终止他人任务）"
             retry_items.append(item)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:  # noqa: BLE001 重试失败即最终失败
             logger.warning("重试上传 %s 失败: %s", pend.plan.zip_path.name, exc)
             item.status = "failed"
@@ -1425,8 +1579,12 @@ def iter_upload_zips_for_dates(
     跨日共用入口锁 + 统一重试；供 Gradio 逐日刷聊天，工具路径用
     upload_zips_for_dates 取最终结果即可。
     """
-    with _upload_lock():
-        yield from _iter_upload_zips_for_dates(output_dir, dates, client or AthenaClient())
+    check_cancelled()
+    with _upload_lock(), ExitStack() as stack:
+        if client is None:
+            client = AthenaClient()
+            stack.callback(client.close)
+        yield from _iter_upload_zips_for_dates(output_dir, dates, client)
 
 
 def _iter_upload_zips_for_dates(
@@ -1445,6 +1603,7 @@ def _iter_upload_zips_for_dates(
     blocked_datasets: Dict[str, int] = {}
     deferred: List[PendingRetry] = []
     for date in dates:
+        check_cancelled()
         day_dir = root / date
         datasets_dir = day_dir / "datasets"
         if not datasets_dir.is_dir() or not any(datasets_dir.glob("*.zip")):
@@ -1475,6 +1634,7 @@ def _iter_upload_zips_for_dates(
             )
         yield {"type": "day", "day_report": day_report}
 
+    check_cancelled()
     uncertain_targets = {name for name, job_id in blocked_datasets.items() if not job_id}
     retry_items = _retry_deferred(deferred, client, uncertain_targets) if deferred else []
     result = _build_upload_result(

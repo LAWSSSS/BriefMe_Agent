@@ -11,10 +11,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
+import requests
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.image_download_route import is_yongfeng_dataset_upload
+from agent.yongfeng import scrap_uploader as upload
 from agent.yongfeng.scrap_uploader import (
     CLASSIFICATION_ZIP_NAME,
     IMPURITY_ZIP_NAME,
@@ -400,7 +403,7 @@ def test_success_record_failure_preserves_pending_and_does_not_retry(monkeypatch
         original = Path.open
 
         def failing_open(path, *args, **kwargs):
-            if path.name == "uploaded.txt":
+            if path.name == "uploaded.txt" and args and args[0] == "a":
                 raise OSError("无法写入")
             return original(path, *args, **kwargs)
 
@@ -417,14 +420,11 @@ def test_pending_record_failure_prevents_job_submission(monkeypatch):
         root = Path(td)
         folder = root / "2026-09-01" / "datasets"
         _mkzip(folder, "重废1_实例分割数据集.zip")
-        original = Path.open
+        def failing_replace(src, dst):
+            assert Path(dst).name == upload.PENDING_FILE_NAME
+            raise PermissionError("无法写入")
 
-        def failing_open(path, *args, **kwargs):
-            if path.name == "upload_pending.txt":
-                raise OSError("无法写入")
-            return original(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", failing_open)
+        monkeypatch.setattr(os, "replace", failing_replace)
         client = _FakeClient()
         result = upload_zips_for_dates(str(root), dates=["2026-09-01"], client=client)
         assert result["failed"] == 1
@@ -1080,6 +1080,173 @@ def test_unconfirmed_creation_looks_up_original_key_on_next_run(tmp_path):
     assert upload_zips_for_dates(str(tmp_path), client=client)["skipped"] == 1
     assert client.calls.count("put") == 1
     assert len([call for call in client.calls if call.startswith("job:")]) == 1
+
+
+@pytest.mark.parametrize("status", [2, None, 99, 1, TimeoutError(), 4, 5])
+def test_pending_recheck_requires_confirmed_failure(tmp_path, status):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    upload._record_pending(z, "永锋-废钢分类", 77, 42)
+    client = _FakeClient(statuses=[3])
+    real_status = client.get_job_status
+
+    def get_status(job_id):
+        if job_id != 77:
+            return real_status(job_id)
+        if isinstance(status, Exception):
+            raise status
+        return {"status": status, "info": {"success": 0, "total": 1}}
+
+    client.get_job_status = get_status
+    upload_zips_for_dates(str(tmp_path), client=client)
+    assert client.calls.count("put") == int(status in (4, 5))
+    assert bool(upload._load_pending(directory)) == (status not in (4, 5))
+
+
+@pytest.mark.parametrize("failure", ["timeout", "502", "missing_id", "missing_code", "redirect"])
+def test_creation_uncertain_no_replay_even_after_restart(tmp_path, failure):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    client = _FakeClient()
+    client.create_import_job = AthenaClient.create_import_job.__get__(client)
+    client.find_import_job_by_key = Mock(return_value=None)
+    client._token = "mock"
+    client._session = Mock()
+
+    def create(*args, **kwargs):
+        assert not kwargs["allow_redirects"]
+        assert upload._load_pending(directory)[z.name]["object_key"] == "tmp/uploads/datasets/abc123"
+        if failure == "timeout":
+            raise requests.Timeout()
+        response = Mock(status_code={"502": 502, "redirect": 307}.get(failure, 200))
+        response.json.return_value = {} if failure == "missing_code" else {"code": 0, "data": {}}
+        return response
+
+    client._session.request.side_effect = create
+    result = upload_zips_for_dates(str(tmp_path), client=client)
+    assert result["failed"] == 1 and not result["retry_items"]
+    assert client.calls.count("put") == client._session.request.call_count == 1
+    assert upload._load_pending(directory)[z.name]["job_id"] == 0
+    other = _FakeClient()
+    other.find_import_job_by_key = Mock(return_value=None)
+    again = upload_zips_for_dates(str(tmp_path), client=other)
+    assert again["failed"] == 1 and not other.calls
+    other.find_import_job_by_key.assert_called_once_with(42, "tmp/uploads/datasets/abc123")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_import_can_resume_after_login(tmp_path, status):
+    folder = tmp_path / "2026-09-01" / "datasets"
+    _mkzip(folder, CLASSIFICATION_ZIP_NAME)
+    client = _FakeClient()
+    client.create_import_job = AthenaClient.create_import_job.__get__(client)
+    client._token = "mock"
+    client._session = Mock()
+    client._session.request.return_value = Mock(status_code=status)
+    with pytest.raises(upload.CredentialAuthError):
+        upload_zips_for_dates(str(tmp_path), client=client)
+    assert client._session.request.call_count == 1
+    assert not upload._load_pending(folder)
+    assert upload_zips_for_dates(str(tmp_path), client=_FakeClient())["uploaded"] == 1
+
+
+def test_auth_error_during_uncertain_job_lookup_keeps_object_key(tmp_path):
+    folder = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(folder, CLASSIFICATION_ZIP_NAME)
+    client = _FakeClient()
+    client.create_import_job = AthenaClient.create_import_job.__get__(client)
+    client._token = "mock"
+    client._session = Mock()
+    client._session.request.side_effect = [requests.Timeout(), Mock(status_code=401), Mock(status_code=403)]
+    client.login = Mock(return_value="ignored")
+    with pytest.raises(upload.CredentialAuthError):
+        upload_zips_for_dates(str(tmp_path), client=client)
+    assert upload._load_pending(folder)[z.name]["object_key"] == "tmp/uploads/datasets/abc123"
+    assert client.calls.count("put") == 1
+
+
+def test_legacy_pending_formats_do_not_replay(tmp_path):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    pending = directory / upload.PENDING_FILE_NAME
+    row = f"{z.name}\t永锋-废钢分类\t{{}}\t42\t2026-09-01"
+    pending.write_text(row.format("UNKNOWN"), encoding="utf-8")
+    client = _FakeClient()
+    assert "UNKNOWN" in upload_zips_for_dates(str(tmp_path), client=client)["summary_text"]
+    assert not client.calls
+    # 主干在提交前后各追加一行，同一对象的后续行会带回任务号。
+    row += '\tkey\t1\t["test.jpg"]\n'
+    pending.write_text(row.format(0) + row.format(555), encoding="utf-8")
+    assert upload._load_pending(directory)[z.name]["job_id"] == 555
+    client.imported_images[42] = {"test.jpg"}
+    client.get_job_status = Mock(return_value={"status": 3, "info": {"total": 1, "success": 1}})
+    assert upload_zips_for_dates(str(tmp_path), client=client)["skipped"] == 1
+    assert not pending.exists() and "put" not in client.calls
+
+
+def test_write_job_id_failure_keeps_original_key(tmp_path, monkeypatch):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    original = os.replace
+
+    def fail_job_id(src, dst):
+        if Path(src).read_text(encoding="utf-8").split("\t")[2] != "0":
+            raise PermissionError()
+        original(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_job_id)
+    client = _FakeClient()
+    result = upload_zips_for_dates(str(tmp_path), client=client)
+    assert result["failed"] == 1 and not result["retry_items"]
+    assert sum(c.startswith("job:") for c in client.calls) == 1
+    pending = upload._load_pending(directory)[z.name]
+    assert pending["job_id"] == 0
+    assert pending["object_key"] == "tmp/uploads/datasets/abc123"
+
+
+@pytest.mark.parametrize("name", [upload.RECORD_FILE_NAME, upload.PENDING_FILE_NAME])
+@pytest.mark.parametrize("failure", ["denied", "malformed", "decode"])
+def test_unreadable_records_block_upload(tmp_path, name, failure, monkeypatch):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    record = directory / name
+    record.write_bytes(b"broken" if failure != "decode" else b"\\xff")
+    if failure == "denied":
+        read = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == record:
+                raise PermissionError()
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+    client = _FakeClient()
+    with pytest.raises(upload.YongfengRecordError):
+        upload_zips_for_dates(str(tmp_path), client=client)
+    assert not client.calls
+
+
+def test_retry_rechecks_records_before_resubmission(tmp_path):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    plan = plan_day_zips(directory)[0]
+    (directory / upload.PENDING_FILE_NAME).write_text("broken", encoding="utf-8")
+    client = _FakeClient()
+    with pytest.raises(upload.YongfengRecordError):
+        upload._retry_deferred([upload.PendingRetry(plan, reason="timeout")], client, set())
+    assert not client.calls
+
+
+def test_upload_lock_released_on_generator_close(tmp_path):
+    args = dict(output_dir=str(tmp_path), dates=["2026-09-01"], client=_FakeClient())
+    first = upload.iter_upload_zips_for_dates(**args)
+    try:
+        assert next(first)["type"] == "day"
+        with pytest.raises(YongfengUploadError, match="正在运行"):
+            upload_zips_for_dates(**args)
+    finally:
+        first.close()
+    assert upload_zips_for_dates(**args)["failed"] == 1
 
 
 def test_route_upload_directive():

@@ -49,13 +49,13 @@ def test_yongfeng_upload_shortcut_uses_selection_if_preview_is_stale(monkeypatch
     monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
     import app
 
-    monkeypatch.setattr(app, "_status_html", lambda: "")
+    monkeypatch.setattr(app, "_status_html", lambda **kwargs: "")
     ui = app.build_ui()
     dep = next(item for item in ui.config["dependencies"] if item["api_name"] == "_fill_message")
     fill_command = ui.fns[dep["id"]].fn
-    project, business = "永锋钢铁", "检判原图上传下载"
+    project, business = "永锋钢铁", "检判原图下载与上传"
     shortcuts = app._quick_prompts()[project][business]
-    stale_preview = shortcuts["下载昨日检判原图"]
-    choice = "上传昨日数据集"
+    stale_preview = shortcuts["下载原图（昨日 / 指定日期）"]
+    choice = "上传数据集到金睛平台"
     draft, preview = fill_command(stale_preview, project, business, choice)
     assert draft == preview == shortcuts[choice]
