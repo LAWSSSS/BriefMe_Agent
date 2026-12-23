@@ -145,6 +145,13 @@ class YongfengDatasetUploadConfig:
     impurity_dataset_id: int = int(
         _env("YONGFENG_UPLOAD_IMPURITY_ID", "28392")
     )
+    # 2026-12 新增「轻薄料」数据集；平台按名称可搜到，但固定 id 更稳。
+    light_dataset_name: str = _env(
+        "YONGFENG_UPLOAD_LIGHT_NAME", "永锋-轻薄料"
+    )
+    light_dataset_id: int = int(
+        _env("YONGFENG_UPLOAD_LIGHT_ID", "28842")
+    )
     login_timeout: float = 15.0
     request_timeout: float = 30.0
     minio_timeout: float = 1800.0

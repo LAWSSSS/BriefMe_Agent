@@ -1,6 +1,6 @@
 """把下载产物 datasets/ 里的 zip 上传到赛信金睛视觉AI开发平台。
 
-平台 http://pre-athena-mv.cisdigital.cn（namespace=1），目标为 6 个料型入口、
+平台 http://pre-athena-mv.cisdigital.cn（namespace=1），目标为 7 个料型入口、
 废钢分类和废钢杂质。上传链路如下：
 
   1. POST /api/auth/login/  {username, password} → data.access（JWT）
@@ -18,6 +18,7 @@
 命名规则（用户定稿，zip 前缀能对上就行）：
   废钢分类数据集.zip          → 永锋-废钢分类
   废钢杂质数据集.zip          → 永锋废钢杂质分割（固定 id，默认 28392）
+  轻薄料.zip / 轻薄料_*.zip   → 永锋-轻薄料（默认 id 28842）
   重废1.zip / 重废1_*.zip    → 永锋-重废1
   平均料型 / 平均料型_*.zip   → 平台没有「永锋-平均料型」，跳过并报告
 导入只用无标注模式（options 不带 annotation_format）；先传 zip 再由
@@ -59,7 +60,7 @@ CLASSIFICATION_ZIP_NAME = "废钢分类数据集.zip"
 IMPURITY_ZIP_NAME = "废钢杂质数据集.zip"
 AVERAGE_PREFIX = "平均料型"
 # 有编号的统料必须先于不带编号的统料匹配。
-MATERIAL_PREFIXES = ("重废1", "重废2", "重废3", "统料1", "统料2", "统料", AVERAGE_PREFIX)
+MATERIAL_PREFIXES = ("重废1", "重废2", "重废3", "统料1", "统料2", "统料", "轻薄料", AVERAGE_PREFIX)
 # 平台导入页限制：单文件最大 10GB
 MAX_ZIP_BYTES = 10 * 1024**3
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -71,6 +72,28 @@ UPLOAD_LOG_NAME = "upload_progress.log"
 ACTIVE_JOB_STATUSES = {1, 2}  # 平台状态 1 为等待中，不是失败
 FAILED_JOB_STATUSES = {4, 5, 6, 7}
 UPLOAD_LOCK_PATH = Path.home() / ".cache" / "briefme" / "yongfeng-upload.lock"
+
+
+# 平台已确认的固定入口（避免按名称搜索时遇到改名或空结果）。
+_DEFAULT_FIXED_DATASET_IDS: Dict[str, int] = {
+    "永锋-重废3": 28424,
+    "永锋-统料1": 28426,
+    "永锋-统料2": 28427,
+}
+
+
+def _fixed_dataset_id(dataset_name: str) -> Optional[int]:
+    """少数平台入口名称不稳定，按配置的固定 id 上传，避免搜名失败。
+
+    杂质入口名称不含「永锋-」前缀；轻薄料是 2026-12 新增入口。
+    固定 id 不保证永远指向同一个数据集，调用方必须再用 get_dataset 校验名称。
+    """
+    cfg = settings.yongfeng_upload
+    if dataset_name == cfg.impurity_dataset_name and cfg.impurity_dataset_id:
+        return cfg.impurity_dataset_id
+    if dataset_name == cfg.light_dataset_name and cfg.light_dataset_id:
+        return cfg.light_dataset_id
+    return _DEFAULT_FIXED_DATASET_IDS.get(dataset_name)
 
 
 def _append_upload_log(root: Path, message: str) -> None:
@@ -521,16 +544,19 @@ def plan_day_zips(datasets_dir: Path) -> List[ZipPlan]:
     if not datasets_dir.is_dir():
         return []
     plans: List[ZipPlan] = []
+    cfg = settings.yongfeng_upload
     selected_names = set()
     for zip_path in sorted(datasets_dir.glob("*.zip")):
         if zip_path.name == IMPURITY_ZIP_NAME:
-            dataset_name = settings.yongfeng_upload.impurity_dataset_name
+            dataset_name = cfg.impurity_dataset_name
         else:
             prefix = parse_zip_prefix(zip_path.name)
             if prefix is None:
                 plans.append(ZipPlan(zip_path, skip=True, reason="不是 datasets 打包命名，未上传"))
                 continue
-            dataset_name = f"{settings.yongfeng_upload.dataset_name_prefix}{prefix}"
+            dataset_name = (
+                cfg.light_dataset_name if prefix == "轻薄料" else f"{cfg.dataset_name_prefix}{prefix}"
+            )
             if prefix == AVERAGE_PREFIX:
                 plans.append(ZipPlan(zip_path, dataset_name, skip=True, reason="平台没有平均料型数据集，跳过"))
                 continue
@@ -728,6 +754,21 @@ class AthenaClient:
                 return int(it["id"])
         return None
 
+    def get_dataset(self, dataset_id: int) -> Optional[Dict[str, Any]]:
+        """按 id 取数据集详情；id 在平台上不存在（404）时返回 None。
+
+        用于固定 id 入口上传前的名称校验。
+        """
+        try:
+            body = self._get(f"devel/datasets/{dataset_id}/")
+        except requests.HTTPError as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 404:
+                return None
+            raise
+        data = body.get("data")
+        return data if isinstance(data, dict) else None
+
     def find_running_import_job(self, dataset_id: int) -> Optional[int]:
         """查该数据集入口有没有仍在运行的导入任务（跨指令防护）。
 
@@ -871,18 +912,32 @@ class AthenaClient:
 
 
 def _dataset_id_for_name(client: AthenaClient, dataset_name: str) -> Optional[int]:
-    cfg = settings.yongfeng_upload
-    # 杂质入口平台名不含「永锋-」前缀，用配置的固定 id，避免搜名失败
-    if dataset_name == cfg.impurity_dataset_name and cfg.impurity_dataset_id:
-        return cfg.impurity_dataset_id
-    return client.search_dataset_id(dataset_name)
+    dataset_id = _fixed_dataset_id(dataset_name)
+    if dataset_id is None:
+        return client.search_dataset_id(dataset_name)
+    detail = client.get_dataset(dataset_id)
+    if detail is None:
+        raise YongfengUploadError(f"固定数据集 id={dataset_id} 在平台上不存在，未上传")
+    actual_name = str(detail.get("name") or "").strip()
+    actual_ns = detail.get("namespace")
+    if actual_name != dataset_name or str(actual_ns) != str(client.cfg.namespace):
+        raise YongfengUploadError(
+            f"固定数据集 id={dataset_id} 实际名称为「{actual_name}」，namespace={actual_ns}，"
+            f"与目标「{dataset_name}」、namespace={client.cfg.namespace} 不一致，未上传"
+        )
+    return dataset_id
 
 
 def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
     """核对目标入口，只提交尚未存在的图片，等待导入完成。"""
     item = UploadItem(zip=str(plan.zip_path), dataset_name=plan.dataset_name)
     zip_path = plan.zip_path
-    dataset_id = _dataset_id_for_name(client, plan.dataset_name)
+    try:
+        dataset_id = _dataset_id_for_name(client, plan.dataset_name)
+    except (YongfengUploadError, requests.RequestException) as exc:
+        item.status = "failed"
+        item.message = f"数据集校验失败，未上传：{exc}"
+        return item
     if dataset_id is None:
         item.status = "failed"
         item.message = f"平台上没有数据集「{plan.dataset_name}」（按名称搜索无精确匹配），未上传"

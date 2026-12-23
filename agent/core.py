@@ -152,7 +152,10 @@ def _parse_save_path(text: str) -> str:
     if candidate in {"默认", "default", "空"}:
         return ""
     path = Path(candidate).expanduser()
-    if candidate.startswith("/") or candidate.startswith("~") or path.drive:
+    # POSIX 绝对路径原样保留；Windows 上 Path("/x") 会变成 "\\x"。
+    if candidate.startswith("/"):
+        return candidate
+    if candidate.startswith("~") or path.drive:
         return str(path)
     if re.match(r"^[A-Za-z]:[\\/]", candidate):
         return candidate
