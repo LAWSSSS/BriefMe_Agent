@@ -773,7 +773,11 @@ class SteelCoilAgent:
         user_message: str,
         reason: str,
         errors: Optional[Dict[str, str]] = None,
+        temporary_systems: Tuple[str, ...] = (),
     ) -> str:
+        # 退出本轮续跑后临时凭证即失效。下次一并验证，避免在两个系统之间反复弹窗。
+        if temporary_systems:
+            systems = list(dict.fromkeys([*temporary_systems, *systems]))
         prefill: Dict[str, Dict[str, str]] = {}
         for sys_id in systems:
             prefill[sys_id] = {
@@ -788,6 +792,7 @@ class SteelCoilAgent:
             "reason": reason,
             "errors": dict(errors or {}),
             "prefill": prefill,
+            "remember": not temporary_systems,
         }
         titles = "、".join(get_spec(s).title for s in systems)
         return f"需要登录【{titles}】，请在弹出的登录窗口中填写账号密码并验证登录。"
@@ -846,6 +851,10 @@ class SteelCoilAgent:
         func_name = str(pending["tool_name"])
         tool_args = dict(pending.get("tool_args") or {})
         user_message = str(pending.get("user_message") or "")
+        temporary_systems = tuple(
+            sid for sid in TOOL_REQUIRED_CREDENTIALS.get(func_name, [])
+            if sid in (ephemeral_creds or {})
+        )
 
         with credential_store.temporary_overrides(ephemeral_creds):
             runtime_token = _RUNTIME_CONTEXT.set(
@@ -854,11 +863,11 @@ class SteelCoilAgent:
             try:
                 if cancel_event is None:
                     return self._resume_pending_auth_in_context(
-                        session, on_status, func_name, tool_args, user_message
+                        session, on_status, func_name, tool_args, user_message, temporary_systems
                     )
                 with cancellation_scope(cancel_event):
                     return self._resume_pending_auth_in_context(
-                        session, on_status, func_name, tool_args, user_message
+                        session, on_status, func_name, tool_args, user_message, temporary_systems
                     )
             except TaskCancelled as exc:
                 session["_run_cancelled"] = True
@@ -874,6 +883,7 @@ class SteelCoilAgent:
         func_name: str = "",
         tool_args: Optional[Dict[str, Any]] = None,
         user_message: str = "",
+        temporary_systems: Tuple[str, ...] = (),
     ) -> Tuple[str, Dict[str, Any]]:
         tool_args = dict(tool_args or {})
         if reason := action_guard(user_message, func_name):
@@ -885,6 +895,7 @@ class SteelCoilAgent:
             reply = self._set_pending_auth(
                 session,
                 systems=still_missing,
+                temporary_systems=temporary_systems,
                 tool_name=func_name,
                 tool_args=tool_args,
                 user_message=user_message,
@@ -920,6 +931,7 @@ class SteelCoilAgent:
             reply = self._set_pending_auth(
                 session,
                 systems=[failed_sys],
+                temporary_systems=temporary_systems,
                 tool_name=func_name,
                 tool_args=tool_args,
                 user_message=user_message,

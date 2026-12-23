@@ -352,6 +352,52 @@ def test_agent_expired_saved_password_triggers_reauth_popup_and_resumes(
     assert any(a.get("path") == str(out_xlsx) for a in artifacts)
 
 
+@pytest.mark.parametrize("expired", [True, False])
+def test_temporary_login_retries_both_systems_together(tmp_path, monkeypatch, expired):
+    import app as briefme_app
+    from agent.core import SteelCoilAgent
+
+    monkeypatch.setenv("BRIEFME_CREDENTIALS_PATH", str(tmp_path / "creds.json"))
+    monkeypatch.setattr(
+        settings, "scrap", replace(settings.scrap, employee_id="", password="")
+    )
+    store = briefme_app.credential_store
+    if expired:
+        store.save(YONGYOU_BINXIN, "yy001", "expired_pw")
+
+    def fake_inlet(*args, **kwargs):
+        assert store.get_effective(SAIDI_BINXIN).password == "temp_sd"
+        if store.get_effective(YONGYOU_BINXIN).password == "expired_pw":
+            raise CredentialAuthError(YONGYOU_BINXIN, "用友密码已过期")
+        assert store.get_effective(YONGYOU_BINXIN).password == "temp_yy"
+        return {"summary_text": "料型表生成成功"}
+
+    ag = SteelCoilAgent()
+    ag._tool_scrap_inlet_outlet = fake_inlet
+    session = {"pending_auth": {
+        "systems": [SAIDI_BINXIN],
+        "tool_name": "scrap_inlet_outlet",
+        "tool_args": {"start_date": "2026-12-01", "end_date": "2026-12-01"},
+        "user_message": "生成 2026-12-01 赛迪用友料型表",
+    }}
+    temporary = {SAIDI_BINXIN: ("090001", "temp_sd")}
+    _, session = ag.resume_pending_auth(session, ephemeral_creds=temporary)
+    pending = session["pending_auth"]
+    assert pending["systems"] == [SAIDI_BINXIN, YONGYOU_BINXIN]
+    assert set(pending["errors"]) == ({YONGYOU_BINXIN} if expired else set())
+    assert "temp_sd" not in str(session)
+    assert store.get_effective(SAIDI_BINXIN) is None
+    popup = briefme_app._modal_updates_for_pending_auth(pending)
+    assert popup[briefme_app._modal_remember_idx()]["value"] is False
+
+    temporary[YONGYOU_BINXIN] = ("yy001", "temp_yy")
+    reply, session = ag.resume_pending_auth(session, ephemeral_creds=temporary)
+    assert "料型表生成成功" in reply
+    assert "pending_auth" not in session
+    assert "temp_sd" not in str(session) and "temp_yy" not in str(session)
+    assert store.missing_systems(list(temporary)) == list(temporary)
+
+
 # =====================================================================
 # 4. 独立登录弹窗交互行为（失败不退出不清空 / 部分成功记忆 / 全部成功关闭）
 # =====================================================================

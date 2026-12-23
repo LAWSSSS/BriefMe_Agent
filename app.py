@@ -7009,7 +7009,7 @@ def _modal_updates_for_pending_auth(pending_auth: Dict) -> tuple:
             user_updates=user_updates,
             pass_updates=pass_updates,
         ),
-        gr.update(value=True),
+        gr.update(value=pending_auth.get("remember", True)),
         gr.update(visible=False),
         gr.update(value="登录", interactive=True),
     )
