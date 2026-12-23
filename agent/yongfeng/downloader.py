@@ -232,13 +232,37 @@ def _find_dir_by_flow(day_dir: Path, flow_code: str) -> Optional[Path]:
     return None
 
 
+def _correct_missing_material(path: Path, dest: Path) -> Path:
+    """平台按文件名去重。只补正缺失料型，保留原日期、工位、车次和图片编号。"""
+    old = _IMAGE_INDEX_RE.search(path.stem)
+    new = _IMAGE_INDEX_RE.search(dest.stem)
+    if not old or not new:
+        return path
+    date, _, material = path.stem[:old.start()].partition("_")
+    new_date, _, new_material = dest.stem[:new.start()].partition("_")
+    missing = {"unknown", "unknown_0", "无人工", ""}
+    if date != new_date or material not in missing or new_material in missing:
+        return path
+    corrected = path.with_name(f"{date}_{new_material}{old.group()}{path.suffix}")
+    try:
+        if not corrected.exists():
+            return path.rename(corrected)
+    except OSError:
+        logger.warning("旧图片改名失败，沿用原文件 %s", path)
+    return path
+
+
 def _existing_image(
     truck_dir: Path,
     dest: Path,
     station: str,
     image_index: int,
 ) -> Optional[Path]:
-    """续传：规范文件名命中，或同工位同「第几张」的旧文件（列表顺序变了也能跳过）。"""
+    """续传：规范文件名命中，或同工位同「第几张」的旧文件（列表顺序变了也能跳过）。
+
+    旧料型名（如 unknown / 无人工）命中的文件会顺带改成当前规范名，
+    这样现场新增料型后重跑，已有图片也会得到纠正。
+    """
     candidates = [dest]
     if truck_dir.is_dir():
         for path in truck_dir.iterdir():
@@ -255,8 +279,10 @@ def _existing_image(
         try:
             if not path.is_file() or path.stat().st_size <= 0:
                 continue
-            if _looks_like_image(path.read_bytes()[:16]):
-                return path
+            with path.open("rb") as image:
+                valid = _looks_like_image(image.read(16))
+            if valid:
+                return path if path == dest else _correct_missing_material(path, dest)
             path.unlink()
         except OSError:
             continue

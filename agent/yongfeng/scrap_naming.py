@@ -20,6 +20,7 @@ from agent.yongfeng.scrap_dict import (
     filter_main_candidates,
     get_material_en,
     get_material_name,
+    is_non_download_main_label,
     resolve_download_main_type,
 )
 
@@ -214,7 +215,7 @@ def main_share_from_detail(detail: dict, raw: Optional[dict] = None) -> List[Mat
         deduction.get("declaredSteelTypeName"),
         deduction.get("declaredSteelTypeCode"),
     )
-    if share is None and raw:
+    if share is None and raw and not is_non_download_main_label(deduction.get("declaredSteelTypeName")):
         share = share_from_uploaded_main(raw.get("materialName"), raw.get("declaredSteelType"))
     return [share] if share is not None else []
 
