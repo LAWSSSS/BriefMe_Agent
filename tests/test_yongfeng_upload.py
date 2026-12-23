@@ -24,6 +24,7 @@ from agent.yongfeng.scrap_uploader import (
     upload_zips_for_dates,
     parse_zip_prefix,
     plan_day_zips,
+    _fixed_dataset_id,
 )
 from config.settings import settings
 
@@ -158,6 +159,9 @@ class _FakeClient(AthenaClient):
                 "name": self.cfg.light_dataset_name,
                 "namespace": self.cfg.namespace,
             },
+            28424: {"id": 28424, "name": "永锋-重废3", "namespace": self.cfg.namespace},
+            28426: {"id": 28426, "name": "永锋-统料1", "namespace": self.cfg.namespace},
+            28427: {"id": 28427, "name": "永锋-统料2", "namespace": self.cfg.namespace},
         }
 
     def search_dataset_id(self, dataset_name: str) -> Optional[int]:
@@ -326,6 +330,25 @@ def test_upload_one_zip_light_uses_fixed_id():
         assert client.calls[3] == "put"
         assert client.calls[4] == "job:28842:tmp/uploads/datasets/abc123"
     print("upload_one_zip light fixed id OK")
+
+
+def test_fixed_ids_for_remaining_typed_entries():
+    """重废3 / 统料1 / 统料2 使用用户确认的平台 dataset id。"""
+    assert _fixed_dataset_id("永锋-重废3") == 28424
+    assert _fixed_dataset_id("永锋-统料1") == 28426
+    assert _fixed_dataset_id("永锋-统料2") == 28427
+    with tempfile.TemporaryDirectory() as td:
+        datasets = Path(td) / "2026-12-21" / "datasets"
+        _mkzip(datasets, "重废3_实例分割数据集.zip")
+        plan = [p for p in plan_day_zips(datasets) if not p.skip][0]
+        assert plan.dataset_name == "永锋-重废3"
+        client = _FakeClient(dataset_id=999, statuses=[2, 3])
+        item = upload_one_zip(plan, client)
+        assert item.status == "uploaded"
+        assert item.dataset_id == 28424
+        assert not any(c.startswith("search:") for c in client.calls)
+        assert client.calls[0] == "dataset:28424"
+    print("fixed ids for remaining typed entries OK")
 
 
 def test_upload_one_zip_fixed_id_rejects_wrong_name():
@@ -674,6 +697,7 @@ def main():
     test_upload_one_zip_skips_when_dataset_missing()
     test_upload_one_zip_impurity_uses_fixed_id()
     test_upload_one_zip_light_uses_fixed_id()
+    test_fixed_ids_for_remaining_typed_entries()
     test_upload_one_zip_fixed_id_rejects_wrong_name()
     test_upload_one_zip_fixed_id_missing_dataset()
     test_upload_zips_for_dates_aggregates()

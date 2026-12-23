@@ -76,6 +76,14 @@ def _managed_entry(dataset_name: str) -> bool:
     return bool(impurity) and dataset_name == impurity
 
 
+# 平台已确认的固定入口（避免按名称搜索时遇到改名或空结果）。
+_DEFAULT_FIXED_DATASET_IDS: Dict[str, int] = {
+    "永锋-重废3": 28424,
+    "永锋-统料1": 28426,
+    "永锋-统料2": 28427,
+}
+
+
 def _fixed_dataset_id(dataset_name: str) -> Optional[int]:
     """少数平台入口名称不稳定，按配置的固定 id 上传，避免搜名失败。
 
@@ -87,7 +95,7 @@ def _fixed_dataset_id(dataset_name: str) -> Optional[int]:
         return cfg.impurity_dataset_id
     if dataset_name == cfg.light_dataset_name and cfg.light_dataset_id:
         return cfg.light_dataset_id
-    return None
+    return _DEFAULT_FIXED_DATASET_IDS.get(dataset_name)
 
 
 def _load_uploaded_names(datasets_dir: Path) -> set:
