@@ -348,6 +348,39 @@ def test_yongyou_same_plate_picks_matching_manual_kg():
     assert row.yy_kg == 249
 
 
+def test_yongyou_ambiguous_visits_do_not_reuse_records():
+    day = "2026-12-05"
+    visits = [
+        SourceTruck(day, "苏a1", man_kg=0, yy_type="旧值", yy_pct=99, yy_kg=1),
+        SourceTruck(day, "苏 A1", man_kg=0),
+        SourceTruck(day, "苏A1", man_kg=300),
+    ]
+    hits = [
+        YongyouHit("苏A1", day, "重废", 80, 100, 0),
+        YongyouHit("苏A1", day, "精炉料一", 60, 150, 0),
+        YongyouHit("苏A1", day, "精炉料三", 95, 280, 300),
+    ]
+    for candidates in (hits, list(reversed(hits)), hits[1:]):
+        notes = attach_yongyou(visits, candidates)
+        assert len(notes) == 2 and all("无法唯一匹配" in msg for msg in notes)
+        assert all((row.yy_type, row.yy_pct, row.yy_kg) == ("", None, None) for row in visits[:2])
+        assert (visits[2].yy_type, visits[2].yy_pct, visits[2].yy_kg) == ("精炉料三", 95, 280)
+
+
+def test_yongyou_single_visit_with_multiple_hits_and_tolerance_overlap():
+    day = "2026-12-05"
+    hit = YongyouHit("苏A1", day, "重废", 80, 90, 100)
+    row = SourceTruck(day, "苏A1", man_kg=100)
+    other = SourceTruck(day, "苏A1", man_kg=100.04)
+    assert attach_yongyou([row], [hit, YongyouHit("苏A1", day, "重废", 92, 70, 100.01)])
+    assert row.yy_kg is None
+    assert len(attach_yongyou([row, other], [hit])) == 2
+    assert row.yy_kg is None and other.yy_kg is None
+    other.date = "2026-12-06"
+    assert len(attach_yongyou([row, other], [hit])) == 1
+    assert row.yy_kg == 90 and other.yy_kg is None
+
+
 def test_yongyou_kg_mismatch_leaves_columns_blank():
     row = SourceTruck(
         date="2026-11-01",

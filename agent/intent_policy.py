@@ -83,17 +83,29 @@ def resolve_scrap_download_images(user_message: str, supplied_value: Any) -> boo
     return bool(supplied_value)
 
 
+def _exclude_report_upload(text: str) -> bool:
+    """报表可照常生成。用户要求先确认、附加条件或另指定去向时，不自动写表。"""
+    if not text or _STATUS.search(text) or _NEGATED.search(text):
+        return True
+    return bool(re.search(
+        r"只下载|仅下载|只要本地|只导出本地|暂缓|稍后|晚点|待会|回头|明天再|之后再"
+        r"|(?:等|待|先让|先给).{0,16}(?:确认|核对|审核|审批|看过|同意|通知)"
+        r"|(?:确认|核对|审核|审批|同意|批准)(?:无误|通过|完成)?(?:之?后|再|才)"
+        r"|(?:上传|同步)(?:之?前|需确认|待定)|手动(?:上传|同步)"
+        r"|(?:如果|若|假如|要是|除非|仅当|只有).*(?:上传|同步)"
+        r"|(?:上传|同步|发|传)(?:到|至)(?:(?:微信|项目|工作)?群|网盘|百度网盘|阿里云盘|飞书|钉钉|企业微信|企微|邮箱|邮件|本地|服务器|ftp|oss|s3)",
+        text,
+    ))
+
+
 def requested_binxin_scrap_upload(message: str) -> bool:
     """仅按本轮原文授权双表同步，目标以本机 BINXIN_SCRAP_SHEET_ID 白名单为准。"""
     text = re.sub(r"\s+", "", str(message or "")).lower()
-    if not text or _STATUS.search(text) or _NEGATED.search(text):
+    if _exclude_report_upload(text):
         return False
     if re.search(
-        r"只下载|仅下载|只要本地|只导出本地"
-        r"|暂缓|先让我确认|等我确认|待确认|等确认|确认后再|确认再(?:上传|同步)|(?:上传|同步)前"
-        r"|(?:只|仅)(?:上传|同步)(?:【?永锋|inlet|outlet|明细|周期|汇总|周报|文案|单表|10月份|每日项目群)"
+        r"(?:只|仅)(?:上传|同步)(?:【?永锋|inlet|outlet|明细|周期|汇总|周报|文案|单表|10月份|每日项目群)"
         r"|(?:只|仅)(?:上传|同步)(?:到|至)(?!腾讯文档|测试表|测试文档|正式表|在线表|表格)"
-        r"|(?:上传|同步|发|传)(?:到|至)(?:(?:微信|项目|工作)?群|网盘|百度网盘|阿里云盘|飞书|钉钉|企业微信|企微|邮箱|邮件|本地|服务器|ftp|oss|s3)"
         r"|(?:不|无需|(?<![分识级类])别|只生成|跳过).*(?:上传|同步)"
         r"|(?:上传|同步).*(?:不要|不用|不需要|无需|取消|停止|跳过)",
         text,
@@ -112,14 +124,13 @@ def requested_yongfeng_sinter_upload(message: str) -> bool:
     删掉「并上传」或明确要求只下载/不上传时返回 False。
     """
     text = re.sub(r"\s+", "", str(message or "").lower())
-    if not text:
+    if _exclude_report_upload(text):
         return False
 
     negative_patterns = (
         r"测试表|测试文档",
         r"(不要|不用|不需要|无需|暂不|别|不|仅下载|只下载|只生成|只要本地).{0,8}(上传|同步)",
         r"(上传|同步).{0,8}(不要|不用|不需要|无需|取消|停止|跳过)",
-        r"只下载|仅下载|只要本地报表|只导出本地",
     )
     if any(re.search(pattern, text) for pattern in negative_patterns):
         return False

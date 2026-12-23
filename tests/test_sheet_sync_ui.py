@@ -546,6 +546,23 @@ def test_auto_upload_skips_when_upload_phrase_removed_or_negated(bar, source, on
     online.run.assert_not_called()
 
 
+@pytest.mark.parametrize("clause", [
+    "等我确认后再上传", "先让我核对，之后再上传", "待确认后同步到腾讯文档", "上传前先让我确认",
+    "若数据无误就上传", "如果审核通过就同步正式表", "明天再上传", "稍后手动上传",
+    "上传到飞书", "上传到网盘", "上传暂缓", "是否已上传", "不要自动同步到腾讯文档",
+])
+def test_sinter_auto_upload_needs_immediate_permission(bar, source, online, clause):
+    from agent.core import SteelCoilAgent
+
+    msg = "生成2026-12-14到2026-12-20的永锋烧结矿颗粒度准确率报表，" + clause
+    result = SteelCoilAgent._attach_yongfeng_upload_note({"summary_text": "已生成"}, msg)
+    assert not result["tencent_docs_auto_upload"]
+    session, history, state = _turn(bar, source, user_message=msg)
+    assert list(bar.auto_upload(session, history, state)) == [bar.gr.skip.return_value]
+    online.launch.assert_not_called()
+    online.run.assert_not_called()
+
+
 def test_clear_chat_during_upload_does_not_crash(bar, source, online):
     session, history, state = _turn(bar, source)
 
@@ -574,7 +591,7 @@ def test_yongfeng_tool_result_announces_auto_upload_or_local_only():
         base, "生成 2026-12-16 到 2026-12-20 的烧结矿颗粒度人工筛分 vs 视觉准确率报表"
     )
     assert local_only["tencent_docs_auto_upload"] is False
-    assert "未包含「并上传」" in local_only["summary_text"]
+    assert "仅保存本地" in local_only["summary_text"]
 
 
 def test_redesigned_progress_and_result_cards_match_briefme_classes():

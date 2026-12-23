@@ -94,14 +94,19 @@ def hit_from_row(row: dict, day: str) -> Optional[YongyouHit]:
 
 
 def attach_yongyou(rows: list[SourceTruck], hits: list[YongyouHit]) -> list[str]:
-    """把对得上的用友三列写回 rows。返回未写入的说明。"""
+    """仅在车次与用友记录双向唯一匹配时写回三列，返回未填原因。"""
     grouped: dict[tuple[str, str], list[YongyouHit]] = {}
     for hit in hits:
         key = (normalize_plate(hit.plate), hit.day)
         grouped.setdefault(key, []).append(hit)
 
+    visits: dict[tuple[str, str], list[SourceTruck]] = {}
+    for row in rows:
+        visits.setdefault((normalize_plate(row.plate), row.date), []).append(row)
+
     notes: list[str] = []
     for row in rows:
+        row.yy_type, row.yy_pct, row.yy_kg, row.yy_note = "", None, None, ""
         key = (normalize_plate(row.plate), row.date)
         candidates = grouped.get(key) or []
         if not candidates:
@@ -116,6 +121,16 @@ def attach_yongyou(rows: list[SourceTruck], hits: list[YongyouHit]) -> list[str]
             notes.append(
                 f"{row.date} {row.plate}：用友人工扣杂 {shown} 与表内人工 {row.man_kg} kg 不一致，用友列留空"
             )
+            continue
+        # 同日同车牌可能多次进场。用相同的重量容差反查，避免同一条记录被复用。
+        if len(matched) != 1 or sum(
+            kg_matches(matched[0].manual_kg, visit.man_kg) for visit in visits[key]
+        ) != 1:
+            row.yy_note = (
+                f"{row.date} {row.plate} 人工扣杂 {row.man_kg} kg，"
+                "同日车次与用友记录无法唯一匹配，用友列留空，请核对。"
+            )
+            notes.append(row.yy_note)
             continue
         chosen = matched[0]
         row.yy_type = display_type(chosen.grade) or chosen.grade

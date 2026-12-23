@@ -2749,7 +2749,7 @@ class SteelCoilAgent:
             note = ("☁️ 腾讯文档同步：系统将在本条回复后自动上传至腾讯文档"
                     "（每日项目群发送表格 + 10月份统计表格镔鑫格式）并自动截取周报高清图片，无需手动操作。")
         elif str(user_message or "").strip():
-            note = "📁 本次指令未包含「并上传」，已仅保存本地统计表与周报，不自动上传腾讯文档。"
+            note = "📁 本次仅保存本地统计表与周报，未自动上传到腾讯文档。"
         else:
             return result
         result["summary_text"] = "\n\n".join(filter(None, [str(result.get("summary_text") or "").rstrip(), note]))
@@ -2771,7 +2771,7 @@ class SteelCoilAgent:
             note = "☁️ 腾讯文档同步：系统将在本条回复后自动同步到腾讯文档正式表（同步前自动保存完整备份），无需手动操作。"
             result["summary_text"] = f"{summary}\n\n{note}" if summary else note
         elif str(user_message or "").strip():
-            note = "📁 本次指令未包含「并上传」，已仅保存本地 Excel 报表，不自动上传腾讯文档。"
+            note = "📁 本次仅保存本地 Excel 报表，未自动上传到腾讯文档。"
             result["summary_text"] = f"{summary}\n\n{note}" if summary else note
         return result
 
