@@ -160,7 +160,6 @@ def test_both_plants_are_refused_by_intercept():
 
 def test_help_quick_prompts_are_not_intercepted_as_dual_plant_download():
     import app as briefme_app
-    from agent.yongfeng.scrap_align import is_yongfeng_manual_align
 
     prompts = briefme_app._quick_prompts()
     for proj, businesses in prompts.items():
@@ -179,15 +178,13 @@ def test_help_quick_prompts_are_not_intercepted_as_dual_plant_download():
                     assert not is_shenglong_multilabel_pack(text), f"{proj}/{biz}/{name}"
                     assert not is_binxin_multilabel_pack(text), f"{proj}/{biz}/{name}"
                     assert not is_ambiguous_multilabel_pack(text), f"{proj}/{biz}/{name}"
-                    assert not is_yongfeng_manual_align(text), f"{proj}/{biz}/{name}"
 
     # 普通功能咨询即使同时提及永锋和盛隆检判原图也不应误拦
     assert not is_dual_plant_image_or_pack_request("永锋和盛隆检判原图下载怎么用？")
     assert not is_yongfeng_image_download("永锋检判原图下载支持哪些指令？")
-    assert not is_yongfeng_manual_align("永锋废钢人工检判对齐怎么用？")
 
 
-def test_yongfeng_download_and_upload_dispatch_when_packing_vpn_is_unavailable():
+def test_yongfeng_download_and_upload_dispatch_independently():
     from agent.core import SteelCoilAgent
     from agent.credentials import YONGFENG_SCRAP, YONGFENG_UPLOAD, credential_store
 
@@ -197,13 +194,9 @@ def test_yongfeng_download_and_upload_dispatch_when_packing_vpn_is_unavailable()
     cases = [
         ("download_yongfeng_images", "_tool_download_yongfeng_images"),
         ("upload_yongfeng_datasets", "_tool_upload_yongfeng_datasets"),
-        ("get_daily_stats", "_tool_get_daily_stats"),
     ]
     for tool, handler in cases:
         agent = SteelCoilAgent()
-        agent.vpn = Mock()
-        agent.vpn.check_connectivity.return_value = False
-        agent.vpn.get_connection_prompt.return_value = "请连接打包带 VPN"
         agent.client = Mock()
         call = SimpleNamespace(
             id="tool-1",
@@ -218,21 +211,14 @@ def test_yongfeng_download_and_upload_dispatch_when_packing_vpn_is_unavailable()
         ]
         run_tool = Mock(return_value={"summary_text": "已处理"})
         setattr(agent, handler, run_tool)
-        # 本测试只隔离打包带 VPN，不应被新增的业务系统登录窗口提前拦截。
         with credential_store.temporary_overrides({
             YONGFENG_SCRAP: ("offline", "fixture"),
             YONGFENG_UPLOAD: ("offline", "fixture"),
         }):
             reply, session = agent.chat("执行当前业务", {"messages": []})
 
-        if tool == "get_daily_stats":
-            agent.vpn.check_connectivity.assert_called_once()
-            run_tool.assert_not_called()
-            assert session["vpn_state"] == "waiting_code"
-        else:
-            agent.vpn.check_connectivity.assert_not_called()
-            run_tool.assert_called_once()
-            assert reply == "已处理"
+        run_tool.assert_called_once()
+        assert reply == "已处理"
 
 
 if __name__ == "__main__":
@@ -243,5 +229,5 @@ if __name__ == "__main__":
     test_binxin_image_and_pack_intercept()
     test_multilabel_is_mutually_exclusive()
     test_both_plants_are_refused_by_intercept()
-    test_yongfeng_download_and_upload_dispatch_when_packing_vpn_is_unavailable()
+    test_yongfeng_download_and_upload_dispatch_independently()
     print("All image download route tests PASSED")

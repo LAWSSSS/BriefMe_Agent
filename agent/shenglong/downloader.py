@@ -314,6 +314,10 @@ def expand_date_range(start_date: str, end_date: str) -> list[str]:
 
 def _relative_dates_from_text(text: str) -> list[str]:
     """手册：近 7 天不含今天；昨天=昨日。仅在文中没有 YYYY-MM-DD 时使用。"""
+    if "上周" in text:
+        today = date.today()
+        monday = today - timedelta(days=today.weekday() + 7)
+        return [(monday + timedelta(days=i)).isoformat() for i in range(7)]
     if "近7天" in text or "近 7 天" in text or "近一周" in text:
         start, end = last_complete_7_days(date.today())
         return expand_date_range(start, end)
@@ -364,6 +368,7 @@ def iter_download_images(
     dates: Optional[Sequence[str]] = None,
     progress_callback: Optional[ProgressCallback] = None,
     include_missing_manual: bool = True,
+    auto_upload: bool = False,
 ) -> Iterator[dict]:
     """边下边产出进度事件；最后一条 type=done，含汇总结果。"""
     day_list = parse_requested_dates(
@@ -379,6 +384,8 @@ def iter_download_images(
 
     day_results: list[DayDownloadResult] = []
     zip_paths: list[str] = []
+    upload_lines = []
+    upload_failed = False
 
     try:
         with ShenglongClient() as client:
@@ -476,7 +483,7 @@ def iter_download_images(
                 }
 
                 check_cancelled()
-                zips = pack_day_datasets(output_root / cur, pack_trucks) if pack_trucks else []
+                zips = pack_day_datasets(output_root / cur, pack_trucks, for_athena=auto_upload) if pack_trucks else []
                 day.zip_files = [str(p) for p in zips]
                 zip_paths.extend(day.zip_files)
                 if zips:
@@ -488,6 +495,16 @@ def iter_download_images(
                 writer.event(pack_msg, current_date=cur)
                 yield {"type": "day_packed", "message": pack_msg, "zips": day.zip_files}
 
+                if auto_upload:
+                    from .uploader import upload_day
+                    if zips:
+                        yield {"type": "progress", "message": f"{cur} 正在核对金睛数据仓并上传…"}
+                    else:
+                        upload_lines.append(f"- {cur} 无可上传图片")
+                    for ok, status in upload_day(zips):
+                        upload_failed |= not ok
+                        upload_lines.append(f"- {cur} {status}")
+                        yield {"type": "progress", "message": f"{cur} {status}"}
                 day_results.append(day)
     except TaskCancelled:
         writer.cancel()
@@ -500,10 +517,12 @@ def iter_download_images(
         "failed": sum(d.failed_files for d in day_results),
         "skipped_existing": sum(d.skipped_existing for d in day_results),
         "zip_files": zip_paths,
+        "upload_failed": upload_failed,
+        "upload_summary": ("金睛上传结果（杂质、实例分割、边缘标注，分类包不上传）\n" + "\n".join(upload_lines)) if auto_upload else "",
         "dates": day_list,
         "scp_report": format_sync_report([d.__dict__ for d in day_results]),
     }
-    writer.finish(summary["failed"] == 0)
+    writer.finish(summary["failed"] == 0 and not upload_failed)
     yield {
         "type": "done",
         "message": (
@@ -523,6 +542,7 @@ def download_images_by_date_range(
     dates: Optional[Sequence[str]] = None,
     progress_callback: Optional[ProgressCallback] = None,
     include_missing_manual: bool = True,
+    auto_upload: bool = False,
 ) -> dict:
     """兼容旧入口：跑完整条迭代，返回最终汇总。"""
     if output_dir is None:
@@ -535,6 +555,7 @@ def download_images_by_date_range(
         dates=dates,
         progress_callback=progress_callback,
         include_missing_manual=include_missing_manual,
+        auto_upload=auto_upload,
     ):
         if event.get("type") == "done":
             final = event.get("result") or {}

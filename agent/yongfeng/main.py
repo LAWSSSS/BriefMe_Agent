@@ -47,6 +47,7 @@ def run_report(
     api_code: str | None = None,
     output: str | None = None,
     verbose: bool = False,
+    local_only: bool = False,
 ) -> dict:
     required = {
         "analysis_base_url": analysis_base_url,
@@ -88,7 +89,7 @@ def run_report(
 
     out_path = Path(output) if output else DOWNLOAD_DIR / f"烧结矿颗粒度准确率统计_{start_time[:10]}_{end_time[:10]}.xlsx"
     LOGGER.info("输出报表 %s...", out_path)
-    write_report(out_path, computed)
+    write_report(out_path, computed, local_only=local_only)
     LOGGER.info("完成")
     path_str = str(out_path)
     return {

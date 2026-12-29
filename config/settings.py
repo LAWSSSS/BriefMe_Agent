@@ -36,23 +36,6 @@ def _env(name: str, default: str = "") -> str:
 
 
 @dataclass
-class VisionConfig:
-    """永锋视觉系统配置（打包带项目）。"""
-
-    base_url: str = _env(
-        "YONGFENG_PACKING_BASE_URL",
-        "http://vision.lg.china-yongfeng.com/packing-tape",
-    )
-    username: str = _env("YONGFENG_PACKING_USERNAME")
-    password: str = _env("YONGFENG_PACKING_PASSWORD")
-
-    # F12 Headers 确认的完整路径（base_url 已包含 /packing-tape）
-    login_endpoint: str = "/api/record/doLogin"
-    history_endpoint: str = "/api/monitor/query-condition"
-    statistic_endpoint: str = "/api/monitor/statistic"
-
-
-@dataclass
 class ScrapConfig:
     """镔鑫钢铁睿视废钢智能质检系统配置。"""
 
@@ -128,6 +111,41 @@ class YongfengScrapConfig(ShenglongConfig):
 
 
 @dataclass
+class YongfengOpsConfig:
+    """永锋临港 AI 运维平台配置（K305 视频采集）。"""
+
+    base_url: str = _env(
+        "YONGFENG_OPS_BASE_URL",
+        "http://vision.lg.china-yongfeng.com/platform",
+    )
+    username: str = _env("YONGFENG_OPS_USERNAME")
+    password: str = _env("YONGFENG_OPS_PASSWORD")
+    camera_name: str = _env("YONGFENG_OPS_CAMERA_NAME", "K305物料识别")
+    login_timeout: float = 15.0
+    request_timeout: float = 30.0
+    download_timeout: float = 1800.0
+    poll_interval: float = 5.0
+    # K305 常在采集时段结束后很久才从「未开始」变成「已完成」，额外等待要留足。
+    poll_extra_sec: float = 1800.0
+
+
+@dataclass
+class YongfengOreFinesConfig:
+    """永锋块矿返矿粉识别系统：用检测周期判断画面里有没有料在运动。"""
+
+    base_url: str = _env(
+        "YONGFENG_ORE_FINES_BASE_URL",
+        "http://vision.lg.china-yongfeng.com/ore-fines",
+    )
+    username: str = _env("YONGFENG_ORE_FINES_USERNAME")
+    password: str = _env("YONGFENG_ORE_FINES_PASSWORD")
+    login_timeout: float = 15.0
+    request_timeout: float = 30.0
+    # 检测周期可能在采集开始前就已开始，查询时向前多取一段。
+    lookback_sec: int = 6 * 3600
+
+
+@dataclass
 class YongfengDatasetUploadConfig:
     """永锋废钢数据集上传（赛信金睛视觉 AI 开发平台）配置。"""
 
@@ -174,7 +192,7 @@ class VPNConfig:
     password: str = _env("YONGFENG_VPN_PASSWORD")
     check_url: str = _env(
         "YONGFENG_VPN_CHECK_URL",
-        "http://vision.lg.china-yongfeng.com/packing-tape/",
+        "http://vision.lg.china-yongfeng.com/srape-steel/",
     )
     timeout: float = 5.0
 
@@ -236,7 +254,6 @@ class YongfengConfig:
 
 @dataclass
 class Settings:
-    vision: VisionConfig = field(default_factory=VisionConfig)
     vpn: VPNConfig = field(default_factory=VPNConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     tencent_docs: TencentDocsConfig = field(default_factory=TencentDocsConfig)
@@ -244,6 +261,10 @@ class Settings:
     scrap: ScrapConfig = field(default_factory=ScrapConfig)
     shenglong: ShenglongConfig = field(default_factory=ShenglongConfig)
     yongfeng_scrap: YongfengScrapConfig = field(default_factory=YongfengScrapConfig)
+    yongfeng_ops: YongfengOpsConfig = field(default_factory=YongfengOpsConfig)
+    yongfeng_ore_fines: YongfengOreFinesConfig = field(
+        default_factory=YongfengOreFinesConfig
+    )
     yongfeng_upload: YongfengDatasetUploadConfig = field(
         default_factory=YongfengDatasetUploadConfig
     )

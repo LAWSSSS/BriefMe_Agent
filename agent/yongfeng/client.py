@@ -17,6 +17,8 @@ from agent.credentials import (
     YONGFENG_SINTER_VISUAL,
     CredentialAuthError,
     credential_store,
+    hash_yongfeng_sinter_analysis_password,
+    sinter_analysis_login_failure_message,
 )
 from agent.task_control import TaskCancelled, check_cancelled
 from .dict import BINS, MATERIAL_LABEL
@@ -220,7 +222,14 @@ def _raise_sinter_auth(system_id: str, resp: requests.Response, body: Any) -> No
     if not isinstance(body, dict):
         return
     msg = str(body.get("message") or body.get("msg") or "").strip()
-    if body.get("success") is False or "密码" in msg or "账号或" in msg:
+    code = body.get("code")
+    if (
+        body.get("success") is False
+        or code in (40836, "40836")
+        or "密码" in msg
+        or "账号或" in msg
+        or "用户名" in msg
+    ):
         raise CredentialAuthError(system_id, msg or "账号或密码错误")
 
 
@@ -232,23 +241,29 @@ def _login_analysis(cfg: HttpConfig) -> Dict[str, str]:
         "captchaId": "",
         "account": cfg.analysis_account,
         "domainNumber": "",
-        "password": cfg.analysis_password,
+        "password": hash_yongfeng_sinter_analysis_password(cfg.analysis_password),
     }
     req_timeout = (min(5.0, float(cfg.timeout)), float(cfg.timeout))
     with requests.Session() as session:
         session.headers.update(headers)
         session.get(cfg.analysis_base_url.rstrip("/") + "/auth/", timeout=req_timeout, verify=False)
         resp = session.post(url, headers={"Content-Type": "application/x-www-form-urlencoded"}, data=payload, timeout=req_timeout, verify=False)
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+        fail_msg = sinter_analysis_login_failure_message(
+            resp.status_code,
+            body if isinstance(body, dict) else {},
+        )
+        if fail_msg:
+            raise CredentialAuthError(YONGFENG_SINTER_ANALYSIS, fail_msg)
         if resp.status_code in (401, 403):
             raise CredentialAuthError(
                 YONGFENG_SINTER_ANALYSIS,
                 f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
             )
         resp.raise_for_status()
-        try:
-            body = resp.json()
-        except Exception:
-            body = None
         _raise_sinter_auth(YONGFENG_SINTER_ANALYSIS, resp, body)
         auth = _extract_auth_from_response(resp, session)
     logger.info("人工登录完成: cookie=%s token=%s", bool(auth.get("cookie")), bool(auth.get("token")))

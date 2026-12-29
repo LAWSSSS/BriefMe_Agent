@@ -105,21 +105,27 @@ def pack_multilabel_from_disk(
 def pack_day_datasets(
     day_dir: Path,
     trucks: Iterable[dict],
+    *,
+    for_athena: bool = False,
 ) -> list[Path]:
     """一天下完后：只打主料/平均料型的实例+边缘包。多标签包等人工筛图后再打。"""
     groups: dict[str, list[Path]] = defaultdict(list)
+    originals: list[Path] = []
     for truck in trucks:
         files = [Path(p) for p in (truck.get("files") or [])]
         files = [p for p in files if p.is_file() and p.stat().st_size > 0]
         if not files:
             continue
+        originals.extend(files)
         shares: Sequence[MaterialShare] = truck.get("shares") or []
         kind, stem = classify_pack_group(shares)
         if kind == "none" or not stem:
             continue
+        if for_athena and stem in {"剪料1", "剪料2", "剪料3", "剪料4"}:
+            stem = "剪料"
         groups[stem].extend(files)
 
-    if not groups:
+    if not groups and not (for_athena and originals):
         return []
 
     datasets_dir = Path(day_dir) / "datasets"
@@ -128,6 +134,8 @@ def pack_day_datasets(
         for stale in datasets_dir.glob(pattern):
             stale.unlink(missing_ok=True)
     created: list[Path] = []
+    if for_athena:
+        created.append(write_images_zip(datasets_dir / "废钢杂质数据集.zip", originals))
     for stem, files in groups.items():
         for suffix in (INSTANCE_SUFFIX, EDGE_SUFFIX):
             created.append(

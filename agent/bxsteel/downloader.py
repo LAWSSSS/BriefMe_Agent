@@ -328,6 +328,10 @@ def expand_date_range(start_date: str, end_date: str) -> list[str]:
 
 
 def _relative_dates_from_text(text: str) -> list[str]:
+    if "上周" in text:
+        today = date.today()
+        monday = today - timedelta(days=today.weekday() + 7)
+        return [(monday + timedelta(days=i)).isoformat() for i in range(7)]
     if "近7天" in text or "近 7 天" in text or "近一周" in text:
         start, end = last_complete_7_days(date.today())
         return expand_date_range(start, end)

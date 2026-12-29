@@ -140,7 +140,7 @@ def _maybe_upload_to_tencent_docs(output_path: Path) -> None:
         logger.warning("腾讯文档上传失败，本地报表仍已生成: %s", output_path, exc_info=True)
 
 
-def write_report(output_path: Path, result: Dict[str, Any]) -> None:
+def write_report(output_path: Path, result: Dict[str, Any], *, local_only: bool = False) -> None:
     wb = Workbook()
     ws1 = wb.active
     _write_sheet(ws1, "成3#烧结矿", result.get("1#", {}).get("rows", []))
@@ -148,4 +148,5 @@ def write_report(output_path: Path, result: Dict[str, Any]) -> None:
     _write_sheet(ws2, "203#烧结矿", result.get("2#", {}).get("rows", []))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
-    _maybe_upload_to_tencent_docs(output_path)
+    if not local_only:
+        _maybe_upload_to_tencent_docs(output_path)

@@ -8,7 +8,7 @@
 
   应用栏：品牌块 + 当日日期 + 四个 VPN 状态灯 + 刷新操作按钮
   左栏  ：指令台卡片（标题·项目·业务·指令·待发送内容·填入按钮同框）
-         + 文件下载路径卡片 + 文件上传卡片（均为常展开，可交互强调）
+         + 文件下载路径卡片
   右栏  ：对话卡片（标题行 / 气泡区 / 输入区）+ 输出中心卡片（日志·文档·图片三标签）
 
 Agent 业务逻辑完全不改，仅重写 app.py 的 UI 层。
@@ -124,15 +124,16 @@ from agent.yongfeng.downloader import (
     iter_download_images as iter_yongfeng_images,
     parse_requested_dates as parse_yongfeng_dates,
 )
-from agent.yongfeng.scrap_align import (
-    format_align_summary,
-    is_yongfeng_manual_align,
-    iter_align_manual,
-    resolve_manual_path,
-    uploaded_to_path,
-)
 from agent.yongfeng.scrap_packager import pack_multilabel_from_disk as pack_yongfeng_multilabel
 from agent.yongfeng.scrap_uploader import iter_upload_zips_for_dates
+from agent.yongfeng.k305_video import (
+    ask_dataset_path_message,
+    is_k305_dataset_reply,
+    is_k305_video_collect,
+    iter_run_k305_video,
+    parse_dataset_ref,
+    verify_dataset_warehouse,
+)
 from config.settings import settings
 
 logging.basicConfig(
@@ -229,8 +230,8 @@ def _normalize_run_status(run: Dict, active_ids: set[str]) -> Dict:
 # =====================================================================
 # VPN 状态探测
 # =====================================================================
-def _check_packing_vpn() -> bool:
-    """永锋专网是否连通（探测打包带业务域名，与烧结矿/检判原图同一 VPN）"""
+def _check_yongfeng_vpn() -> bool:
+    """永锋专网是否连通（探测永锋废钢业务域名，与烧结矿/检判原图同一 VPN）"""
     try:
         return vpn_probe.check_connectivity()
     except Exception:
@@ -279,7 +280,7 @@ def _check_yongyou_vpn() -> bool:
 def _run_status_checks() -> Dict[str, bool]:
     """四个独立站点并行探测；只在后台单 worker 中执行。"""
     checks = (
-        ("packing", _check_packing_vpn),
+        ("packing", _check_yongfeng_vpn),
         ("scrap", _check_scrap_vpn),
         ("shenglong", _check_shenglong_vpn),
         ("yongyou", _check_yongyou_vpn),
@@ -1570,6 +1571,12 @@ def clear_chat(session: Optional[Dict] = None):
     next_session["messages"] = []
     next_session["chat_tasks"] = {}
     next_session.pop("pending_auth", None)
+    next_session.pop("pending_binxin_dates", None)
+    next_session.pop("pending_yongfeng_dates", None)
+    next_session.pop("pending_shenglong_dates", None)
+    next_session.pop("pending_shenglong_report_dates", None)
+    next_session.pop("pending_sinter_dates", None)
+    next_session.pop("pending_yongyou_dates", None)
     return (
         "",
         [],
@@ -1615,23 +1622,46 @@ def first_run_path_notice(history: list):
 # =====================================================================
 # 快捷 prompt（左侧指令台）—— 点选后展示用途/改法说明并预览，再「填入输入框」
 # =====================================================================
+def _image_date_reply(message: str, session: dict) -> str:
+    """仅在追问后的下一轮接收纯日期；切换业务时清除等待状态。"""
+    yongfeng = session.pop("pending_yongfeng_dates", False)
+    shenglong = session.pop("pending_shenglong_dates", False)
+    if not session.pop("pending_binxin_dates", False) and not shenglong and not yongfeng:
+        return message
+    command = "下载【盛隆】检判原图" if shenglong else "下载【镔鑫】球机原图"
+    if yongfeng:
+        command = "下载【永锋】检判原图并上传金睛"
+    text = message.strip().rstrip("。")
+    text = re.sub(r"近\s*7\s*天", "近7天", text)
+    if re.fullmatch(r"[\d\s./、，,年月日到至~～-]+", text):
+        day = r"\d{4}-\d{2}-\d{2}"
+        if not re.fullmatch(fr"{day}(?:\s*(?:、|，|,|到|至|-)\s*{day})*", text):
+            return command
+    if re.fullmatch(r"昨天|昨日|近\s*7\s*天|近一周|上周|[\d\s./、，,年月日到至~～-]+", text):
+        return f"{command} {text}"
+    return message
+
+
 def _quick_prompt_catalog(
     current_day: Optional[date] = None,
 ) -> Dict[str, Dict[str, Dict[str, Tuple[str, str]]]]:
     """返回 {项目: {业务: {指令名: (待发送内容, 指令说明)}}}。"""
     day = current_day or date.today()
     yesterday = (day - timedelta(days=1)).strftime("%Y-%m-%d")
-    week_start = (day - timedelta(days=7)).strftime("%Y-%m-%d")
-    today_s = day.strftime("%Y-%m-%d")
     complete_week_start, complete_week_end = last_complete_7_days(day)
-    prev_end_date = date.fromisoformat(complete_week_start) - timedelta(days=1)
-    prev_week_start = (prev_end_date - timedelta(days=6)).strftime("%Y-%m-%d")
-    prev_week_end = prev_end_date.strftime("%Y-%m-%d")
+
+    def download_hint(target: str, result: str) -> str:
+        return (
+            f"默认下载昨天（{yesterday}）的数据。修改待发送内容中的日期即可。\n"
+            f"连续 7 天：下载 {complete_week_start} 到 {complete_week_end} 的{target}。\n"
+            f"只选两天：{complete_week_start}、{yesterday}（用顿号隔开）。\n"
+            f"删除日期再发送，系统会询问下载日期。\n{result}"
+        )
 
     help_commands: Dict[str, Tuple[str, str]] = {
         "全部功能与典型用法": (
             "请列出你支持的所有功能和典型用法示例。"
-            "分【打包带钢卷 @ 永锋】【烧结矿颗粒度 @ 永锋】【检判原图下载与上传 @ 永锋】【废钢扣杂准确率核对 @ 永锋】"
+            "分【烧结矿颗粒度 @ 永锋】【检判原图下载与上传 @ 永锋】【K305视频采集 @ 永锋】"
             "【废钢检判 @ 镔鑫】【球机图像下载 @ 镔鑫】【用友检判统计 @ 镔鑫】"
             "【检判原图下载 @ 盛隆】【废钢检判 @ 盛隆】回答。",
             "列出这个助手能做的所有事情，并给出每项的示例指令。",
@@ -1639,26 +1669,14 @@ def _quick_prompt_catalog(
     }
     return {
         "永锋钢铁": {
-            "打包带钢卷": {
-                "昨日打包带情况": (
-                    "发昨天的打包带情况",
-                    "统计昨天打包了多少钢卷，其中捆扎正常、异常、没识别出来的各有多少。想看别的日期，把「昨天」改成具体日期即可。",
-                ),
-                "下载昨日打包带异常图": (
-                    "下载昨天打包带的异常图片",
-                    "把捆扎道数不对的钢卷照片下载到本地，方便人工复查。想换日期，可改成某一天，或「A 到 B」一段日期。",
-                ),
-            },
             "烧结矿颗粒度": {
-                "昨日准确率报表": (
-                    f"生成 {yesterday} 的烧结矿颗粒度人工筛分 vs 视觉准确率报表",
-                    "用化验室人工筛分的粒度结果，检验视觉系统测得准不准，导出对比 Excel。想看别的日期，改掉日期即可。",
-                ),
-                "区间（7天）准确率报表": (
-                    f"生成并上传 {complete_week_start} 到 {complete_week_end} 的"
-                    "烧结矿颗粒度人工筛分 vs 视觉准确率报表",
-                    "用化验室人工筛分的粒度结果，检验视觉系统在一段时间内测得准不准，导出对比 Excel 并自动上传到腾讯文档。"
-                    "默认最近 7 天（不含今天），想换时间段就改起止日期；如果只要本地报表不上传，删掉「并上传」即可。",
+                "生成准确率报表": (
+                    f"生成 {yesterday} 的【永锋】烧结矿颗粒度人工筛分 vs 视觉准确率报表",
+                    f"默认昨天（{yesterday}）。在待发送内容中替换日期即可。\n"
+                    f"单日：{yesterday}\n"
+                    f"连续多天：{complete_week_start} 到 {yesterday}（合成一份）\n"
+                    f"指定几天：{complete_week_start}、{yesterday}（每天一份）\n"
+                    "也可删掉日期再发送，按提示回复日期。Excel 仅保存到本地，不上传。",
                 ),
                 "同步续传与恢复": (
                     "检查永锋烧结矿腾讯文档同步状态（续传、恢复与记录）",
@@ -1666,48 +1684,25 @@ def _quick_prompt_catalog(
                 ),
             },
             "检判原图下载与上传": {
-                "下载原图（昨日 / 指定日期）": (
-                    f"下载 {yesterday} 的【永锋】检判原图",
-                    "下载智能判级用的车辆照片，并自动整理成模型训练用的压缩包。想下载不连续的几天，日期之间用「、」隔开。",
-                ),
-                "下载原图（近 7 天 / 日期区间）": (
-                    f"下载 {complete_week_start} 到 {complete_week_end} 的【永锋】检判原图",
-                    "下载一段连续日期内智能判级用的车辆照片，并自动整理成模型训练用的压缩包。默认最近 7 天，想换时间段就改起止日期。",
-                ),
-                "上传数据集到金睛平台": (
-                    f"上传 {yesterday} 的【永锋】数据集",
-                    "把已下载好的训练压缩包上传到金睛平台（模型训练平台）。日期要和下载时一致；想一次上传多天，日期之间用「、」隔开。",
+                "下载检判原图并上传金睛": (
+                    f"下载 {yesterday} 的【永锋】检判原图并上传金睛",
+                    f"默认昨天（{yesterday}）。改日期或删掉日期后发送。\n"
+                    f"连续多天：{complete_week_start} 到 {yesterday}\n"
+                    f"指定几天：{complete_week_start}、{yesterday}\n"
+                    "自动上传杂质、料型实例和边缘包，分类包仅存本地。",
                 ),
             },
-            "废钢扣杂准确率核对": {
-                "核对人工表并生成扣杂准确率表": (
-                    "核对【永锋】人工检判表与视觉质检实绩，生成扣杂准确率表",
-                    "先在下方「文件上传」放入人工检判表（Excel）。系统按日期和车牌找到同一车，比较视觉系统与人工扣的杂质重量，相差不超过 150 kg 算准确，最后给出准确率和明细表。",
+            "块矿返矿粉采集": {
+                "K305视频采集": (
+                    "K305视频采集。任务名称：K305视频采集。视频名称：K305视频。"
+                    "现在开始采集1分钟。",
+                    "按你给的时间采集 K305 视频。发送后还要再提供金睛数据仓链接或编号，验证通过才会开始采集。",
                 ),
             },
             "支持哪些指令": dict(help_commands),
         },
         "镔鑫钢铁": {
             "废钢检判": {
-                "昨日废钢检判情况": (
-                    f"发 {yesterday} 的【镔鑫】废钢检判情况",
-                    "汇总昨天进厂的废钢车辆：AI 判断料型准不准、扣杂情况，直接在对话里给出文字结论。想看别的日期，改掉日期即可。",
-                ),
-                "近 7 天报表 + 错判图": (
-                    f"导出 {complete_week_start} 到 {complete_week_end} 的"
-                    "【镔鑫】废钢检判报表并下载错判图",
-                    "导出一段时间的检判明细 Excel，同时下载 AI 判错的车辆照片。想换时间段就改起止日期；如果只要表格，就删掉「并下载错判图」。",
-                ),
-                "近 7 天 PPT 汇报页": (
-                    f"按 {complete_week_start} 到 {complete_week_end} 的"
-                    "【镔鑫】检判结果生成对应的 PPT 汇报页",
-                    "把一段时间的检判结果做成一页可编辑的趋势图 PPT，可直接用于周报汇报。想换时间段就改起止日期。",
-                ),
-                "近 7 天各料型统计+汇报": (
-                    f"统计 {complete_week_start} 到 {complete_week_end} 的"
-                    "【镔鑫】各料型周度数据并导出报表",
-                    "按废钢种类（重废、中废等）分别统计一段时间的识别情况，导出 Excel 并附一段总结。想换时间段就改起止日期。",
-                ),
                 "近 7 天废钢检判统计表+周报": (
                     f"生成并上传 {complete_week_start} 到 {complete_week_end} 的"
                     "【镔鑫】废钢检判统计表+周报",
@@ -1716,48 +1711,27 @@ def _quick_prompt_catalog(
                 ),
             },
             "球机图像下载": {
-                "下载球机原图（昨日 / 指定日期）": (
+                "下载球机原图": (
                     f"下载 {yesterday} 的【镔鑫】球机原图",
-                    "下载球机拍的车辆照片，存到「下载路径/镔鑫球机原图/日期」，并自动生成训练压缩包。想下载不连续的几天，日期之间用「、」隔开。",
-                ),
-                "下载球机原图（近 7 天 / 日期区间）": (
-                    f"下载 {complete_week_start} 到 {complete_week_end} 的【镔鑫】球机原图",
-                    "下载一段连续日期内球机拍的车辆照片，存到「下载路径/镔鑫球机原图/日期」，并自动生成训练压缩包。默认最近 7 天，想换时间段就改起止日期。",
-                ),
-                "按天分别打包（全部日期）": (
-                    "按天分别打包目录下全部已筛好的【镔鑫】多标签与分割包（每天各自存进当日 datasets）",
-                    "先手动删掉不合格的照片再发送。每天单独重新打一套训练包，放回各自日期文件夹；重废1/2/3 分开。",
-                ),
-                "按天分别打包（指定日期）": (
-                    f"按天分别打包 {yesterday} 的已筛【镔鑫】多标签与分割包",
-                    "先手动删掉不合格的照片再发送。只重新打包指定日期的训练包，放回该日期文件夹；重废1/2/3 分开。想打包多天，日期之间用「、」隔开。",
-                ),
-                "跨天合并打包（合为一套包·重废合并）": (
-                    "合并打包目录下全部已筛好的【镔鑫】多标签与分割包（跨天合并到一个目录，重废1/2/3合并为单项重废）",
-                    "先手动删掉不合格的照片再发送。把所有日期的照片合成一套训练包，放在「合并数据集_首日至末日」；重废1/2/3 合为一类「重废」。每天原来的包不受影响。",
+                    download_hint("【镔鑫】球机原图", "按天、按车保存原图，自动生成实例分割和边缘分割包。"),
                 ),
             },
             "用友检判统计": {
-                "下载昨日检判结果图": (
+                "下载检判结果图": (
                     f"下载 {yesterday} 的用友检判结果图片并生成统计 Excel",
-                    "从用友系统下载昨天的检判结果图片，并生成统计 Excel。想看别的日期，改掉日期即可。",
-                ),
-                "下载近 7 天 / 区间检判结果图": (
-                    f"下载 {week_start} 到 {today_s} 的用友检判结果图片并生成统计 Excel",
-                    "从用友系统下载一段时间的检判结果图片，每天各生成一份统计 Excel。想换时间段就改起止日期。",
+                    download_hint("用友检判结果图片并生成统计 Excel", "每天生成一份统计 Excel。"),
                 ),
             },
             "支持哪些指令": dict(help_commands),
         },
         "盛隆钢铁": {
             "检判原图下载": {
-                "下载原图（昨日 / 指定日期）": (
+                "下载检判原图并上传金睛": (
                     f"下载 {yesterday} 的【盛隆】检判原图",
-                    "下载智能判级用的车辆照片，并自动生成分割训练包；多标签训练包要等人工筛完照片后再打。想下载不连续的几天，日期之间用「、」隔开。",
-                ),
-                "下载原图（近 7 天 / 日期区间）": (
-                    f"下载 {complete_week_start} 到 {complete_week_end} 的【盛隆】检判原图",
-                    "下载一段连续日期内智能判级用的车辆照片，并自动生成分割训练包；多标签训练包要等人工筛完照片后再打。默认最近 7 天，想换时间段就改起止日期。",
+                    download_hint(
+                        "【盛隆】检判原图",
+                        "自动上传杂质、实例分割和边缘标注数据到金睛，不上传分类包和多标签包。",
+                    ),
                 ),
                 "筛图后打包多标签（全部日期）": (
                     "确认打包保存目录下全部已筛完的【盛隆】废钢多标签分类数据集",
@@ -1769,27 +1743,13 @@ def _quick_prompt_catalog(
                 ),
             },
             "废钢检判": {
-                "昨日废钢检判情况": (
-                    f"发 {yesterday} 的【盛隆】废钢检判情况",
-                    "汇总昨天进厂的废钢车辆：AI 判断料型准不准、扣的杂质重量和人工是否一致，直接给出文字结论。想看别的日期，改掉日期即可。",
-                ),
-                "单周期检判报表（近 7 天）": (
-                    f"导出 {complete_week_start} 到 {complete_week_end} 的"
-                    "【盛隆】废钢检判报表",
-                    "导出一段时间的检判明细 Excel（默认最近 7 天，不含今天），想换时间段就改起止日期。",
-                ),
-                "多周期累积主表（常规口径）": (
-                    "生成【盛隆】多周期累积主表，把以下周期汇总到一个 xlsx："
-                    f"{prev_week_start} 至 {prev_week_end}、"
-                    f"{complete_week_start} 至 {complete_week_end}",
-                    "把多个时间段（如每周一段）放进同一张 Excel，逐段对比准确率并累计。想增减时间段，时间段之间用「、」隔开。",
-                ),
-                "多周期累积主表（重废1/2/3归一化口径）": (
-                    "生成【盛隆】重废1/2/3归一化准确率主表，把以下周期汇总到一个 xlsx"
-                    "（排除人工不含重废1/2/3的车次）："
-                    f"{prev_week_start} 至 {prev_week_end}、"
-                    f"{complete_week_start} 至 {complete_week_end}",
-                    "把多个时间段放进同一张 Excel 逐段对比并累计，但只用人工判为重废1/2/3 的车辆来算准确率。想增减时间段，时间段之间用「、」隔开；想把两段算作一个周期，句末加「其中 A 至 B、C 至 D 当作一个周期」。",
+                "单周期检判报表": (
+                    f"导出 {yesterday} 的【盛隆】废钢检判报表",
+                    f"默认昨天（{yesterday}）。可改日期，或删掉日期后发送。\n"
+                    "按天数：近 5 天（截至昨天）\n"
+                    f"连续日期：{complete_week_start} 到 {yesterday}\n"
+                    f"指定几天：{complete_week_start}、{yesterday}\n"
+                    "仅统计选中日期，合成一份本地 Excel。",
                 ),
             },
             "支持哪些指令": dict(help_commands),
@@ -1813,7 +1773,7 @@ def _quick_prompts(
 
 
 def _quick_prompt_hint_html(hint: str) -> str:
-    safe_hint = html.escape((hint or "").strip())
+    safe_hint = html.escape((hint or "").strip()).replace("\n", "<br>")
     if not safe_hint:
         return ""
     return (
@@ -2261,95 +2221,6 @@ footer { display: none !important; }
 .gradio-container .setting-card .card-body {
     padding: 12px 16px 14px !important;
     gap: 10px !important;
-}
-/* 上传投放区（Gradio 6 空态 = 整块可点击的 button） */
-.gradio-container .card .block.upload-zone {
-    border: 2px dashed #bfdbfe !important;
-    border-radius: 12px !important;
-    background: #f7fbff !important;
-    min-height: 120px !important;
-    height: 120px !important;
-    padding: 0 !important;
-    overflow: hidden !important;
-    box-shadow:
-        0 1px 3px rgba(15, 23, 42, .07),
-        0 2px 7px rgba(25, 131, 240, .06) !important;
-    cursor: pointer !important;
-    transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
-}
-.gradio-container .card .block.upload-zone:hover {
-    border-color: var(--bm-navy) !important;
-    background: #eff7ff !important;
-    box-shadow: 0 0 0 3px rgba(25, 131, 240, .10) !important;
-}
-.gradio-container .card .block.upload-zone:active { background: #e6f2ff !important; }
-.gradio-container .card .block.upload-zone:focus-within {
-    border-color: var(--bm-navy) !important;
-    box-shadow: 0 0 0 3px rgba(25, 131, 240, .20) !important;
-}
-/* 空态按钮铺满投放区，内容居中 */
-.gradio-container .upload-zone > button {
-    width: 100% !important;
-    min-height: 118px !important;
-    height: 100% !important;
-    padding: 16px 12px !important;
-    display: flex !important;
-    flex-direction: column !important;
-    align-items: center !important;
-    justify-content: center !important;
-    background: transparent !important;
-    border: none !important;
-    box-shadow:
-        0 1px 3px rgba(15, 23, 42, .07),
-        0 2px 7px rgba(25, 131, 240, .06) !important;
-    cursor: pointer !important;
-}
-/* 隐藏默认英文提示，换成中文（不改 Python 结构） */
-.gradio-container .upload-zone > button .wrap {
-    font-size: 0 !important;
-    display: flex !important;
-    flex-direction: column !important;
-    align-items: center !important;
-    justify-content: center !important;
-    gap: 6px !important;
-    line-height: 1.5 !important;
-    min-height: 0 !important;
-    height: auto !important;
-}
-.gradio-container .upload-zone > button .wrap .or { display: none !important; }
-.gradio-container .upload-zone > button .wrap::before {
-    content: "拖拽文件到此处";
-    font-size: 13px !important;
-    font-weight: 600 !important;
-    color: var(--bm-text) !important;
-}
-.gradio-container .upload-zone > button .wrap::after {
-    content: "或点击选择 .xlsx 文件";
-    font-size: 12px !important;
-    color: var(--bm-text-3) !important;
-}
-.gradio-container .upload-zone > button .icon-wrap {
-    width: 26px !important;
-    height: 26px !important;
-    color: var(--bm-navy) !important;
-}
-.gradio-container .upload-zone > button .icon-wrap svg {
-    stroke: var(--bm-navy) !important;
-}
-/* 已选文件态：收起虚线大框，改为紧凑行式预览 */
-.gradio-container .card .block.upload-zone:has(.file-preview) {
-    border-style: solid !important;
-    border-color: var(--bm-border) !important;
-    background: var(--bm-soft) !important;
-    min-height: 0 !important;
-    height: auto !important;
-    box-shadow: none !important;
-    cursor: default !important;
-}
-.gradio-container .upload-zone .file-preview,
-.gradio-container .upload-zone .file-preview-holder {
-    background: transparent !important;
-    border: none !important;
 }
 /* 保存路径输入框 */
 .gradio-container .card .form { background: transparent !important; }
@@ -7388,11 +7259,11 @@ def build_ui() -> gr.Blocks:
                             )
                             business_select = gr.Dropdown(
                                 choices=list(catalog["永锋钢铁"].keys()),
-                                value="打包带钢卷",
+                                value="烧结矿颗粒度",
                                 show_label=False,
                                 container=False,
-                                filterable=False,
-                                allow_custom_value=False,
+                                # 切业务时旧指令值可能短暂对不上 choices，放开以免发送被 Gradio 卡住。
+                                allow_custom_value=True,
                                 elem_classes="task-dropdown business-dropdown",
                             )
                         with gr.Column(elem_classes="card-section"):
@@ -7402,13 +7273,12 @@ def build_ui() -> gr.Blocks:
                             )
                             command_select = gr.Dropdown(
                                 choices=list(
-                                    catalog["永锋钢铁"]["打包带钢卷"].keys()
+                                    catalog["永锋钢铁"]["烧结矿颗粒度"].keys()
                                 ),
-                                value="昨日打包带情况",
+                                value="生成准确率报表",
                                 show_label=False,
                                 container=False,
-                                filterable=False,
-                                allow_custom_value=False,
+                                allow_custom_value=True,
                                 elem_classes="task-dropdown command-dropdown",
                             )
                         with gr.Column(elem_classes="card-section"):
@@ -7416,8 +7286,8 @@ def build_ui() -> gr.Blocks:
                                 '<div class="section-label">待发送内容</div>',
                                 elem_classes="bare",
                             )
-                            init_text, init_hint = catalog["永锋钢铁"]["打包带钢卷"][
-                                "昨日打包带情况"
+                            init_text, init_hint = catalog["永锋钢铁"]["烧结矿颗粒度"][
+                                "生成准确率报表"
                             ]
                             command_preview = gr.Textbox(
                                 value=init_text,
@@ -7469,24 +7339,6 @@ def build_ui() -> gr.Blocks:
                                 elem_classes="path-action-btn",
                             )
 
-                # 从属卡片 2：文件上传（常展开，重点强调投放区）
-                with gr.Group(elem_classes="card card-flat setting-card upload-card"):
-                    gr.HTML(
-                        '<div class="card-head">'
-                        '<div class="card-title">文件上传</div>'
-                        '<div class="card-note">永锋扣杂核对 · 人工检判表</div>'
-                        "</div>",
-                        elem_classes="bare",
-                    )
-                    with gr.Column(elem_classes="card-body"):
-                        manual_file = gr.File(
-                            label="永锋人工检判表",
-                            file_types=[".xlsx"],
-                            type="filepath",
-                            show_label=False,
-                            elem_classes="upload-zone",
-                        )
-
             # --- 右侧：对话 + 产物停靠 ---
             with gr.Column(scale=4, min_width=480, elem_classes="main-col"):
                 with gr.Group(elem_classes="card chat-card"):
@@ -7518,7 +7370,7 @@ def build_ui() -> gr.Blocks:
                             "或在下方直接输入问题。"
                             "</div>"
                             '<div class="chat-empty-eg">'
-                            "试试：发 2026-04-15 的废钢检判情况"
+                            "试试：生成近 7 天的【镔鑫】废钢检判统计表+周报"
                             "</div>"
                             "</div>"
                         ),
@@ -7536,7 +7388,7 @@ def build_ui() -> gr.Blocks:
                     )
                     with gr.Row(elem_classes="composer"):
                         msg = gr.Textbox(
-                            placeholder="输入消息，如：发 2026-04-15 的废钢检判情况 ...",
+                            placeholder="输入消息，如：生成近 7 天的【镔鑫】废钢检判统计表+周报 ...",
                             show_label=False,
                             scale=9,
                             container=False,
@@ -7976,7 +7828,21 @@ def build_ui() -> gr.Blocks:
             cancel_event = cancel_event or threading.Event()
             dest = (save_dir or "").strip() or _parse_save_path(message)
             if site == "yongfeng":
-                dates = parse_yongfeng_dates(message)
+                try:
+                    dates = parse_yongfeng_dates(message.replace("～", "到").replace("~", "到"))
+                    for day in dates:
+                        date.fromisoformat(day)
+                except (ValueError, OverflowError):
+                    dates = []
+                if not dates:
+                    session["pending_yongfeng_dates"] = True
+                    start, end = last_complete_7_days(date.today())
+                    history.append({"role": "assistant", "content": (
+                        f"请回复永锋原图日期：单日 {end}，连续多天 {start} 到 {end}，"
+                        f"指定几天 {start}、{end}。下载后自动上传金睛，分类包仅存本地。"
+                    )})
+                    yield history, session, None, None, [], None
+                    return
                 iter_fn = iter_yongfeng_images
                 site_name = "永锋"
                 source = "srape-steel"
@@ -8032,7 +7898,7 @@ def build_ui() -> gr.Blocks:
             download_cred_map = {
                 "binxin": ([SAIDI_BINXIN], "bxsteel_download_images", "赛迪废钢系统"),
                 "shenglong": ([SHENGLONG_SCRAP], "download_shenglong_images", "盛隆废钢系统"),
-                "yongfeng": ([YONGFENG_SCRAP], "download_yongfeng_images", "永锋废钢检判系统"),
+                "yongfeng": ([YONGFENG_SCRAP, YONGFENG_UPLOAD], "download_yongfeng_images", "永锋废钢检判系统和金睛平台"),
             }
             req_systems, tool_name, login_title = download_cred_map[site]
             missing = credential_store.missing_systems(req_systems)
@@ -8061,6 +7927,10 @@ def build_ui() -> gr.Blocks:
             note = ""
             if site == "shenglong" and "MINIO图像下载" in message:
                 note = "已改为走 3000 业务系统，不再扫描 MinIO 桶。\n"
+            if site == "shenglong":
+                note += "每天下载完成后自动上传杂质、实例分割和边缘标注数据至金睛，分类包不上传。\n"
+            if site == "yongfeng":
+                note = "下载完成后自动上传杂质、料型实例和边缘包到金睛，分类包仅存本地。\n"
             if site == "binxin":
                 start_text = (
                     f"📥 正在下载【镔鑫】球机原图（{date_label}）\n"
@@ -8095,7 +7965,7 @@ def build_ui() -> gr.Blocks:
 
             try:
                 for event in _iter_in_thread(
-                    lambda: iter_fn(output_dir=dest, dates=dates),
+                    lambda: iter_fn(output_dir=dest, dates=dates, **({"auto_upload": True} if site in ("shenglong", "yongfeng") else {})),
                     cancel_event=cancel_event,
                 ):
                     if event is None:
@@ -8116,7 +7986,7 @@ def build_ui() -> gr.Blocks:
                         continue
                     if event.get("type") == "done":
                         result = event.get("result") or {}
-                        if site == "yongfeng" and result.get("failed"):
+                        if site == "yongfeng" and (result.get("failed") or result.get("upload_failed")):
                             session["_run_failed"] = True
                         zips = result.get("zip_files") or []
                         zip_text = "\n".join(f"- {p}" for p in zips) if zips else "- 无"
@@ -8142,21 +8012,21 @@ def build_ui() -> gr.Blocks:
                             )
                         else:
                             if site == "yongfeng":
-                                pack_note = (
-                                    "已自动打好「废钢分类数据集」，以及按主料型的实例分割包和边缘分割包。\n"
-                                    "永锋不再另打「废钢多标签分类数据集」。"
-                                )
-                                pack_label = "废钢分类数据集和按料型的实例/边缘分割包"
+                                pack_note = "分类包仅存本地。\n" + result.get("upload_summary", "")
+                                pack_label = "本地数据集"
                             else:
                                 pack_note = (
                                     "「废钢多标签分类数据集」还没打。"
                                     "请按日期、按车次打开文件夹删掉不合格图，"
                                     "再点指令「确认打包多标签」或在对话里发送：确认打包【盛隆】废钢多标签分类数据集。"
                                 )
-                                pack_label = "实例/边缘分割包"
+                                pack_label = "本地杂质、实例及边缘分割包"
+                                pack_note = result.get("upload_summary", "") + "\n\n" + pack_note
+                                if result.get("upload_failed") or result.get("failed"):
+                                    session["_run_failed"] = True
                             scp_block = f"{scp_text}\n" if scp_text else ""
                             done_block = (
-                                f"✅ 完成：新下载 {result.get('success', 0)} 张，"
+                                f"{'⚠️ 部分未完成' if result.get('upload_failed') or result.get('failed') else '✅ 完成'}：新下载 {result.get('success', 0)} 张，"
                                 f"跳过 {result.get('skipped_existing', 0)} 张，"
                                 f"失败 {result.get('failed', 0)} 张\n"
                                 f"进度日志：{result.get('output_dir')}/download_progress.log\n"
@@ -8431,158 +8301,91 @@ def build_ui() -> gr.Blocks:
                     session["_run_cancelled"] = True
 
         # ========== 其他功能处理器（普通）==========
-        def align_manual_handler(
-            message, history, session, manual_upload, *, cancel_event=None
-        ):
+        def k305_video_handler(message, history, session, save_dir):
+            """K305 一次性视频采集：先确认数据仓，再建任务、等待、下载、上传。"""
             history = _normalize_chat_history(history)
-            cancel_event = cancel_event or threading.Event()
-            path = resolve_manual_path(message, manual_upload)
-            example_manual_path = Path.home() / "Downloads" / "废钢人工判定.xlsx"
+            working = copy.deepcopy(session or {"vpn_state": "unknown", "messages": []})
+            dest = (save_dir or "").strip()
             xlsx, pptx, imgs = _scan_latest_artifacts()
-            if not path or not Path(path).is_file():
+            pending = str(working.get("pending_k305_collect") or "").strip()
+            dataset_ref = parse_dataset_ref(message)
+            collect_message = message if is_k305_video_collect(message) else pending
+
+            if is_k305_video_collect(message) and dataset_ref is None:
+                working["pending_k305_collect"] = message
                 history.append({
                     "role": "assistant",
-                    "content": (
-                        "请先在左侧「文件上传（永锋扣杂核对 · 人工检判表）」拖入或选择 xlsx，"
-                        "或在消息里写上文件绝对路径。\n"
-                        "例如：核对【永锋】人工检判表与视觉质检实绩，生成扣杂准确率表 "
-                        f"`{example_manual_path}`"
-                    ),
+                    "content": ask_dataset_path_message(message),
                 })
-                yield history, session, xlsx, pptx, imgs, None
+                yield history, working, xlsx, pptx, imgs, None
                 return
-            missing = credential_store.missing_systems([YONGFENG_SCRAP])
-            if missing:
-                reply = SteelCoilAgent._set_pending_auth(
-                    session,
-                    systems=missing,
-                    tool_name="yongfeng_align_scrap_manual",
-                    tool_args={"manual_file": path},
-                    user_message=message,
-                    reason=(
-                        "执行【永锋】废钢扣杂准确率核对前需要先登录永锋废钢检判系统，"
-                        "登录成功后会自动继续核对。"
-                    ),
-                )
-                history.append({"role": "assistant", "content": reply})
-                yield history, session, xlsx, pptx, imgs, None
+
+            if not collect_message:
+                history.append({
+                    "role": "assistant",
+                    "content": "没有待执行的块矿采集指令。请先发送采集内容，再提供数据仓路径。",
+                })
+                yield history, working, xlsx, pptx, imgs, None
                 return
-            align_header = (
-                "开始核对永锋废钢人工检判表与视觉质检实绩（生成扣杂准确率表）。\n"
-                f"人工表：{path}\n"
-                "按同日同车牌匹配已完成的视觉质检记录，以 |差值|≤150kg 判定合格；对不上的记为未检判。"
-            )
-            align_action = "正在核对视觉质检与人工检判数据"
-            started_at = time.monotonic()
-            last_update_at = started_at
-            last_tick_sec = 0
-            progress_lines: List[str] = []
+
+            if dataset_ref is None:
+                history.append({
+                    "role": "assistant",
+                    "content": ask_dataset_path_message(collect_message),
+                })
+                yield history, working, xlsx, pptx, imgs, None
+                return
+
             history.append({
                 "role": "assistant",
-                "content": _render_stream_content(
-                    align_header,
-                    progress_lines,
-                    max_tail=60,
-                    running=True,
-                    action_label=align_action,
-                    elapsed=0.0,
-                    idle_elapsed=0.0,
+                "content": (
+                    ask_dataset_path_message(collect_message)
+                    + "\n正在验证上传数据仓是否可用。验证通过前不会创建采集任务。"
                 ),
             })
-            yield history, session, xlsx, pptx, imgs, None
+            yield history, working, xlsx, pptx, imgs, None
+            lines = [history[-1]["content"]]
             try:
-                for event in _iter_in_thread(
-                    lambda: iter_align_manual(path), cancel_event=cancel_event
-                ):
-                    if event is None:
-                        now = time.monotonic()
-                        sec = int(now - started_at)
-                        if sec != last_tick_sec:
-                            last_tick_sec = sec
-                            history[-1]["content"] = _render_stream_content(
-                                align_header,
-                                progress_lines,
-                                max_tail=60,
-                                running=True,
-                                action_label=align_action,
-                                elapsed=now - started_at,
-                                idle_elapsed=now - last_update_at,
-                            )
-                        yield history, session, xlsx, pptx, imgs, None
-                        continue
-                    if event.get("type") == "status":
-                        progress_lines.append(str(event.get("message") or ""))
-                        last_update_at = time.monotonic()
-                        last_tick_sec = int(last_update_at - started_at)
-                        history[-1]["content"] = _render_stream_content(
-                            align_header,
-                            progress_lines,
-                            max_tail=60,
-                            running=True,
-                            action_label=align_action,
-                            elapsed=last_update_at - started_at,
-                            idle_elapsed=0.0,
-                        )
-                    elif event.get("type") == "done":
-                        history[-1]["content"] = _render_stream_content(
-                            align_header,
-                            progress_lines,
-                            max_tail=60,
-                            running=False,
-                            final_block=format_align_summary(event.get("result") or {}),
-                        )
-                    xlsx, pptx, imgs = _scan_latest_artifacts()
-                    yield history, session, xlsx, pptx, imgs, None
-            except CredentialAuthError as exc:
-                credential_store.invalidate_password(exc.system_id)
-                reply = SteelCoilAgent._set_pending_auth(
-                    session,
-                    systems=[exc.system_id],
-                    tool_name="yongfeng_align_scrap_manual",
-                    tool_args={"manual_file": path},
-                    user_message=message,
-                    reason=f"{get_spec(exc.system_id).title}密码验证失败，请重新填写并登录。",
-                    errors={exc.system_id: exc.detail},
-                )
-                history[-1]["content"] = _render_stream_content(
-                    align_header, progress_lines, max_tail=60, running=False,
-                    final_block=reply,
-                )
-                yield history, session, xlsx, pptx, imgs, None
-            except TaskCancelled:
-                if isinstance(session, dict):
-                    session["_run_cancelled"] = True
-                history[-1]["content"] = _render_stream_content(
-                    align_header,
-                    progress_lines,
-                    max_tail=60,
-                    running=False,
-                    final_block="任务已由用户停止。",
-                )
-                xlsx, pptx, imgs = _scan_latest_artifacts()
-                yield history, session, xlsx, pptx, imgs, None
+                verified = verify_dataset_warehouse(dataset_ref)
             except Exception as exc:
-                if isinstance(session, dict):
-                    session["_run_failed"] = True
-                history[-1]["content"] = _render_stream_content(
-                    align_header,
-                    progress_lines,
-                    max_tail=60,
-                    running=False,
-                    final_block=f"❌ 对齐失败：{exc}\n请确认永锋 VPN 已连接，并且人工表能打开。",
-                )
+                working.pop("pending_k305_collect", None)
+                lines.append(f"数据仓验证失败，已拒绝执行采集：{exc}")
+                history[-1]["content"] = "\n".join(lines)
+                yield history, working, xlsx, pptx, imgs, None
+                return
+
+            working.pop("pending_k305_collect", None)
+            lines.append(
+                f"数据仓可用：{verified['name']}（id={verified['dataset_id']}）。开始采集。"
+            )
+            history[-1]["content"] = "\n".join(lines)
+            yield history, working, xlsx, pptx, imgs, None
+            try:
+                for event in iter_run_k305_video(
+                    collect_message,
+                    output_dir=dest or None,
+                    dataset_id=int(verified["dataset_id"]),
+                    dataset_name=str(verified["name"]),
+                    athena=verified.get("client"),
+                ):
+                    # 结束事件只是把前面已经逐条显示过的结果再汇总一次，聊天里不再重复贴。
+                    if event.get("type") == "done":
+                        continue
+                    lines.append(str(event.get("message") or ""))
+                    history[-1]["content"] = "\n".join(lines)
+                    xlsx, pptx, imgs = _scan_latest_artifacts()
+                    yield history, working, xlsx, pptx, imgs, None
+            except Exception as exc:
+                lines.append(f"K305 视频采集失败：{exc}")
+                history[-1]["content"] = "\n".join(lines)
                 xlsx, pptx, imgs = _scan_latest_artifacts()
-                yield history, session, xlsx, pptx, imgs, None
-            else:
-                if cancel_event.is_set() and isinstance(session, dict):
-                    session["_run_cancelled"] = True
+                yield history, working, xlsx, pptx, imgs, None
 
         def normal_handler(
             user_message,
             history,
             session,
             save_dir,
-            manual_upload=None,
             *,
             cancel_event=None,
         ):
@@ -8615,7 +8418,6 @@ def build_ui() -> gr.Blocks:
                         working_session,
                         on_status=emit_status,
                         output_dir=(save_dir or "").strip(),
-                        manual_file=uploaded_to_path(manual_upload),
                         cancel_event=cancel_event,
                     )
                 except Exception as exc:
@@ -8691,7 +8493,6 @@ def build_ui() -> gr.Blocks:
             history,
             session,
             save_dir,
-            manual_upload,
             *,
             cancel_event=None,
         ):
@@ -8707,6 +8508,11 @@ def build_ui() -> gr.Blocks:
                     else:
                         user_message = str(content).strip()
 
+            user_message = _image_date_reply(user_message, session)
+            if session.pop("pending_yongyou_dates", False) and re.fullmatch(
+                r"昨天|昨日|近\s*7\s*天|近一周|上周|[\d\s./、，,年月日到至~～-]+", user_message
+            ):
+                user_message = f"下载 {user_message} 的用友检判结果图片并生成统计 Excel"
             if reason := action_guard(user_message):
                 history = _normalize_chat_history(history)
                 history.append({"role": "assistant", "content": reason})
@@ -8717,14 +8523,15 @@ def build_ui() -> gr.Blocks:
                 yield history, session, None, None, [], None
                 return
 
-            if is_yongfeng_manual_align(user_message):
-                for result in align_manual_handler(
-                    user_message,
-                    history,
-                    session,
-                    manual_upload,
-                    cancel_event=cancel_event,
-                ):
+            agent._default_shenglong_output_dir = (save_dir or "").strip()
+            agent._default_yongfeng_output_dir = (save_dir or "").strip()
+            pending_k305 = ""
+            if isinstance(session, dict):
+                pending_k305 = str(session.get("pending_k305_collect") or "")
+            if is_k305_video_collect(user_message) or is_k305_dataset_reply(
+                user_message, pending_k305
+            ):
+                for result in k305_video_handler(user_message, history, session, save_dir):
                     yield result
             elif is_dual_plant_image_or_pack_request(user_message):
                 xlsx, pptx, imgs = _scan_latest_artifacts()
@@ -8807,6 +8614,22 @@ def build_ui() -> gr.Blocks:
                 ):
                     yield result
             elif is_shenglong_image_download(user_message):
+                try:
+                    requested = parse_shenglong_dates(user_message)
+                    for day in requested:
+                        date.fromisoformat(day)
+                except (ValueError, OverflowError):
+                    requested = []
+                if not requested:
+                    session["pending_shenglong_dates"] = True
+                    history = _normalize_chat_history(history)
+                    history.append({"role": "assistant", "content": (
+                        "请回复盛隆检判原图的下载日期。支持单日 `2026-12-18`、区间 "
+                        "`2026-12-18 至 2026-12-20`、指定多日 `2026-12-18、2026-12-20`，"
+                        "也可回复昨天、近7天或上周。下载后自动上传杂质、实例分割和边缘标注数据到金睛。"
+                    )})
+                    yield history, session, None, None, [], None
+                    return
                 for result in download_image_handler(
                     user_message,
                     history,
@@ -8817,6 +8640,24 @@ def build_ui() -> gr.Blocks:
                 ):
                     yield result
             elif is_binxin_image_download(user_message):
+                try:
+                    requested = parse_binxin_dates(user_message)
+                    for day in requested:
+                        date.fromisoformat(day)
+                except (ValueError, OverflowError):
+                    requested = []
+                if not requested:
+                    session["pending_binxin_dates"] = True
+                    history = _normalize_chat_history(history)
+                    history.append({"role": "assistant", "content": (
+                        "请直接回复要下载的【镔鑫】球机原图日期：\n\n"
+                        "- 单日：`2026-12-18`\n"
+                        "- 连续日期：`2026-12-18 至 2026-12-20`\n"
+                        "- 指定多日：`2026-12-18、2026-12-20`\n"
+                        "- 相对日期：`昨天`、`近7天`、`上周`"
+                    )})
+                    yield history, session, None, None, [], None
+                    return
                 for result in download_image_handler(
                     user_message,
                     history,
@@ -8843,7 +8684,6 @@ def build_ui() -> gr.Blocks:
                     history,
                     session,
                     save_dir,
-                    manual_upload,
                     cancel_event=cancel_event,
                 ):
                     yield result
@@ -8853,7 +8693,6 @@ def build_ui() -> gr.Blocks:
             history,
             session,
             save_dir,
-            manual_upload,
             active_project,
             active_business,
             active_command,
@@ -8943,7 +8782,6 @@ def build_ui() -> gr.Blocks:
                     history,
                     current_session,
                     save_dir,
-                    manual_upload,
                     cancel_event=cancel_event,
                 ):
                     out_history, out_session = result[0], result[1]
@@ -9373,11 +9211,6 @@ def build_ui() -> gr.Blocks:
 
         # ------- 事件绑定 -------
         def _fill_message(text, project, business, command):
-            if (project, business) == ("永锋钢铁", "检判原图下载与上传"):
-                selected = _quick_prompt_catalog()[project][business].get(command)
-                if selected is None:
-                    return gr.skip(), gr.skip()
-                return selected[0], selected[0]
             return text, gr.skip()
 
         main_and_modal_outputs = [
@@ -9427,7 +9260,6 @@ def build_ui() -> gr.Blocks:
                     chatbot,
                     session,
                     download_dir,
-                    manual_file,
                     project_select,
                     business_select,
                     command_select,

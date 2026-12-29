@@ -1,26 +1,6 @@
 """把下载产物 datasets/ 里的 zip 上传到赛信金睛视觉AI开发平台。
 
-平台 http://pre-athena-mv.cisdigital.cn（namespace=1），目标为 7 个料型入口、
-废钢分类和废钢杂质。上传链路如下：
-
-  1. POST /api/auth/login/  {username, password} → data.access（JWT）
-  2. GET  /api/devel/datasets/?namespace=1&page=1&name=<名>&group=0
-         &recursive=1&order=-utc_modify&page_size=20&annotation_category=
-         → data[] 精确匹配 name 拿数据集 id
-  3. GET  /api/devel/datasets/<id>/upload/ → MinIO STS 临时密钥
-         {endpoint, access_key, secret_key, session_token, bucket, key, region}
-  4. PUT  {endpoint}/{bucket}/{key}（AWS SigV4，boto3 path-style）
-  5. POST /api/devel/dataset-jobs/?namespace=1
-         {dataset, type:1, namespace, config:{source:{files:[{key}]},
-          options:{mode:1}}}  → data.id 导入任务，平台自动执行
-  6. GET  /api/devel/dataset-jobs/<job_id>/ → status 1 等待 / 2 运行 / 3 成功
-
-命名规则（用户定稿，zip 前缀能对上就行）：
-  废钢分类数据集.zip          → 永锋-废钢分类
-  废钢杂质数据集.zip          → 永锋废钢杂质分割（固定 id，默认 28392）
-  轻薄料.zip / 轻薄料_*.zip   → 永锋-轻薄料（默认 id 28842）
-  重废1.zip / 重废1_*.zip    → 永锋-重废1
-  平均料型 / 平均料型_*.zip   → 平台没有「永锋-平均料型」，跳过并报告
+按固定 ID、名称和 namespace=1 校验金睛目标。实例和边缘包分开上传，分类仅保留本地。
 导入只用无标注模式（options 不带 annotation_format）；先传 zip 再由
 程序显式建导入任务（手动导入）。单条失败不中断，全部进总结。
 
@@ -30,11 +10,12 @@
 - 平台报告的导入数与本次提交数量一致，且能查到全部提交图片，才写 uploaded.txt
 - MinIO 直传卡死：超过 upload_timeout（默认 5 分钟）终止该条并统一重试
 - 等待或运行中的任务保留并重查，避免取消后部分导入造成叠图
-- 空 / 损坏 zip、平均料型包在计划阶段跳过
+- 空 / 损坏 zip、分类包在计划阶段跳过
 - 登录与 API 对 5xx/网络抖动有限次退避重试
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -94,23 +75,17 @@ UPLOAD_LOCK_PATH = Path.home() / ".cache" / "briefme" / "yongfeng-upload.lock"
 
 # 平台已确认的固定入口（避免按名称搜索时遇到改名或空结果）。
 _DEFAULT_FIXED_DATASET_IDS: Dict[str, int] = {
-    "永锋-重废3": 28424,
-    "永锋-统料1": 28426,
-    "永锋-统料2": 28427,
+    "永锋废钢杂质分割": 28392,
+    "永锋-重废1": 28422, "永锋-重废2": 28423, "永锋-重废3": 28424,
+    "永锋-统料": 28425, "永锋-统料1": 28426, "永锋-统料2": 28427,
+    "永锋-轻薄料": 28842, "永锋-轻薄料边缘标注": 29057,
+    "永锋-平均料型": 29059, "永锋-平均料型边缘标注": 29058,
+    "永锋-重废1边缘标注": 28428, "永锋-重废2边缘标注": 28429, "永锋-重废3边缘标注": 28430,
+    "永锋-统料边缘标注": 28431, "永锋-统料1厚剪边缘标注": 28432, "永锋-统料2边缘标注": 28433,
 }
 
 
 def _fixed_dataset_id(dataset_name: str) -> Optional[int]:
-    """少数平台入口名称不稳定，按配置的固定 id 上传，避免搜名失败。
-
-    杂质入口名称不含「永锋-」前缀；轻薄料是 2026-12 新增入口。
-    固定 id 不保证永远指向同一个数据集，调用方必须再用 get_dataset 校验名称。
-    """
-    cfg = settings.yongfeng_upload
-    if dataset_name == cfg.impurity_dataset_name and cfg.impurity_dataset_id:
-        return cfg.impurity_dataset_id
-    if dataset_name == cfg.light_dataset_name and cfg.light_dataset_id:
-        return cfg.light_dataset_id
     return _DEFAULT_FIXED_DATASET_IDS.get(dataset_name)
 
 
@@ -613,30 +588,33 @@ def _zip_skip_reason(zip_path: Path) -> Optional[str]:
     return None
 
 
-def plan_day_zips(datasets_dir: Path) -> List[ZipPlan]:
-    """扫描 <日期>/datasets/ 下的 zip，生成上传计划。
-
-    同料型的多个包内容相同，只选一份。有损坏或空包时选可用的包。
-    废钢杂质数据集.zip 单独映射到平台「永锋废钢杂质分割」。
-    """
+def plan_day_zips(datasets_dir: Path, allowed_paths=None) -> List[ZipPlan]:
+    """自动任务限定本轮产物；手动补传也只允许指定的永锋目标。"""
     if not datasets_dir.is_dir():
         return []
     plans: List[ZipPlan] = []
-    cfg = settings.yongfeng_upload
     selected_names = set()
     for zip_path in sorted(datasets_dir.glob("*.zip")):
-        if zip_path.name == IMPURITY_ZIP_NAME:
-            dataset_name = cfg.impurity_dataset_name
+        if allowed_paths is not None and zip_path not in allowed_paths:
+            continue
+        name = zip_path.name
+        if "分类" in name or zip_path.is_symlink():
+            plans.append(ZipPlan(zip_path, skip=True, reason="分类包或链接仅保留本地"))
+            continue
+        if name == IMPURITY_ZIP_NAME:
+            dataset_name = "永锋废钢杂质分割"
         else:
-            prefix = parse_zip_prefix(zip_path.name)
-            if prefix is None:
-                plans.append(ZipPlan(zip_path, skip=True, reason="不是 datasets 打包命名，未上传"))
+            prefix = parse_zip_prefix(name)
+            if not prefix:
+                plans.append(ZipPlan(zip_path, skip=True, reason="无对应入口，未上传"))
                 continue
-            dataset_name = (
-                cfg.light_dataset_name if prefix == "轻薄料" else f"{cfg.dataset_name_prefix}{prefix}"
-            )
-            if prefix == AVERAGE_PREFIX:
-                plans.append(ZipPlan(zip_path, dataset_name, skip=True, reason="平台没有平均料型数据集，跳过"))
+            if "边缘" in name:
+                material = "统料1厚剪" if prefix == "统料1" else prefix
+                dataset_name = f"永锋-{material}边缘标注"
+            else:
+                dataset_name = f"永锋-{prefix}"
+            if not _fixed_dataset_id(dataset_name):
+                plans.append(ZipPlan(zip_path, skip=True, reason="无对应金睛入口，未上传"))
                 continue
         reason = "同料型已选另一份压缩包" if dataset_name in selected_names else _zip_skip_reason(zip_path)
         plans.append(ZipPlan(zip_path, dataset_name, skip=bool(reason), reason=reason or ""))
@@ -655,7 +633,10 @@ class AthenaClient:
             cfg = replace(cfg, username=rec.username, password=rec.password)
         self.cfg = cfg
         self._session = requests.Session()
+        self._session.trust_env = False
         self._token: str = ""
+        self._refresh_token: str = ""
+        self._token_obtained_at: float = 0.0
 
     def sync_credentials(self, username: str, password: str) -> None:
         if self.cfg.username != username or self.cfg.password != password:
@@ -672,7 +653,44 @@ class AthenaClient:
 
     # ---------- 基础请求 ----------
 
+    @staticmethod
+    def _jwt_claims(token: str) -> Dict[str, Any]:
+        parts = (token or "").split(".")
+        if len(parts) < 2:
+            return {}
+        payload = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        try:
+            data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _token_needs_refresh(self) -> bool:
+        if not self._token:
+            return True
+        exp = self._jwt_claims(self._token).get("exp")
+        try:
+            return exp is not None and time.time() >= float(exp) - 120
+        except (TypeError, ValueError):
+            return False
+
+    def _token_is_fresh(self) -> bool:
+        """新凭证刚签发时，数据仓服务可能还没认这张凭证。"""
+        if not self._token or not self._token_obtained_at:
+            return False
+        return (time.monotonic() - self._token_obtained_at) < 20
+
+    def _remember_token(self, token: str, refresh: str = "") -> None:
+        self._token = token
+        if refresh:
+            self._refresh_token = refresh
+        self._token_obtained_at = time.monotonic()
+
     def login(self) -> str:
+        if self._token and not self._token_needs_refresh():
+            return self._token
+        if self._token and self._refresh_token and self._refresh_access_token():
+            return self._token
         url = f"{self.cfg.base_url}/api/auth/login/"
         last_exc: Optional[BaseException] = None
         login_timeout = (min(5.0, float(self.cfg.login_timeout)), float(self.cfg.login_timeout))
@@ -700,10 +718,11 @@ class AthenaClient:
                         YONGFENG_UPLOAD,
                         f"平台登录失败: {body.get('message')}",
                     )
-                token = (body.get("data") or {}).get("access") or ""
+                data = body.get("data") or {}
+                token = data.get("access") or ""
                 if not token:
                     raise YongfengUploadError("平台登录响应缺少 access token")
-                self._token = token
+                self._remember_token(token, data.get("refresh") or "")
                 logger.info("金睛平台登录成功（%s）", self.cfg.username)
                 return token
             except (CredentialAuthError, TaskCancelled):
@@ -723,9 +742,46 @@ class AthenaClient:
         raise YongfengUploadError(f"平台登录多次重试仍失败: {last_exc}")
 
     def _headers(self) -> Dict[str, str]:
-        if not self._token:
+        if not self._token or self._token_needs_refresh():
             self.login()
-        return {"Authorization": f"Bearer {self._token}"}
+        # 与金睛页面请求头保持一致。
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "aics-fronted": "true",
+            "x-qbee-token": "",
+            "Accept": "application/json, text/plain, */*",
+        }
+
+    def _refresh_access_token(self) -> bool:
+        """用 refresh token 换新的 access token。失败返回 False，由调用方重新登录。"""
+        if not self._refresh_token:
+            return False
+        url = f"{self.cfg.base_url.rstrip('/')}/api/auth/token/refresh/"
+        try:
+            resp = self._session.post(
+                url,
+                json={"refresh": self._refresh_token},
+                headers={
+                    "aics-fronted": "true",
+                    "Accept": "application/json, text/plain, */*",
+                },
+                timeout=self.cfg.login_timeout,
+            )
+            if resp.status_code != 200:
+                return False
+            body = resp.json()
+            payload = body.get("data") if isinstance(body.get("data"), dict) else body
+            if not isinstance(payload, dict):
+                return False
+            token = payload.get("access") or ""
+            if not token:
+                return False
+            self._remember_token(token, payload.get("refresh") or "")
+            logger.info("金睛平台 token 已刷新")
+            return True
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("金睛平台 token 刷新失败: %s", exc)
+            return False
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._request("get", path, params=params)
@@ -739,12 +795,13 @@ class AthenaClient:
         *,
         retry_network: bool = True,
     ) -> Dict[str, Any]:
-        """带 401 自动重登 + 5xx/网络抖动退避重试的 API 请求。"""
+        """复用有效凭证；新凭证暂未生效时先重试同一张，确认失效后再刷新或重登。"""
         url = f"{self.cfg.base_url}/api/{path.lstrip('/')}"
         auth_retried = False
+        activation_tries = 0
         last_exc: Optional[BaseException] = None
         req_timeout = (min(5.0, float(self.cfg.request_timeout)), float(self.cfg.request_timeout))
-        for attempt in range(1, 8):
+        for attempt in range(1, 28):
             check_cancelled()
             try:
                 resp = self._session.request(
@@ -757,10 +814,33 @@ class AthenaClient:
                     allow_redirects=retry_network,
                 )
                 if resp.status_code in (401, 403):
+                    detail = ""
+                    try:
+                        body_401 = resp.json()
+                        if isinstance(body_401, dict):
+                            detail = str(body_401.get("detail") or body_401.get("message") or "")
+                    except Exception:
+                        detail = resp.text or ""
+                    token_not_ready = (
+                        resp.status_code == 401 and "Given token not valid" in detail
+                    )
+                    if token_not_ready and self._token_is_fresh() and activation_tries < 20:
+                        activation_tries += 1
+                        logger.info(
+                            "平台暂未接受刚签发的凭证，%.0f 秒后用同一张凭证重试 %d/20",
+                            1.0,
+                            activation_tries,
+                        )
+                        time.sleep(1.0)
+                        continue
                     if resp.status_code == 401 and retry_network and not auth_retried:
-                        logger.info("平台 token 过期，重新登录")
-                        self._token = ""
+                        logger.info("平台 token 过期，先刷新再重试")
                         auth_retried = True
+                        activation_tries = 0
+                        if not self._refresh_access_token():
+                            self._token = ""
+                            self._refresh_token = ""
+                            self._token_obtained_at = 0.0
                         continue
                     error = CredentialAuthError if retry_network else _ImportAuthRejected
                     raise error(
@@ -793,7 +873,7 @@ class AthenaClient:
                 )
                 if not retryable:
                     raise
-                wait = min(60.0, 2.0 ** attempt)
+                wait = min(60.0, 2.0 ** min(attempt, 6))
                 logger.warning(
                     "平台接口 %s 暂不可用（%s），%.0fs 后重试 %d/7",
                     path,
@@ -911,13 +991,44 @@ class AthenaClient:
                     return int(it["id"])
         return None
 
-    def get_upload_signature(self, dataset_id: int) -> Dict[str, str]:
-        """取 MinIO 直传签名（单文件 key 模式）。"""
-        body = self._get(f"devel/datasets/{dataset_id}/upload/")
+    def get_upload_signature(self, dataset_id: int, bulk: Optional[int] = None) -> Dict[str, str]:
+        """取 MinIO 直传签名。视频导入页会带 bulk=1，废钢上传保持原来的单文件请求。"""
+        params = {"bulk": bulk} if bulk is not None else None
+        body = self._get(f"devel/datasets/{dataset_id}/upload/", params=params)
         data = body.get("data") or {}
-        if not data.get("key"):
+        if not data.get("key") and not data.get("prefix"):
             raise YongfengUploadError(f"数据集 {dataset_id} 上传签名缺少 key")
         return data
+
+    @staticmethod
+    def object_key_for_upload(signature: Dict[str, Any], filename: str) -> str:
+        """按金睛导入页规则生成对象名：有 prefix 时拼文件名，否则用 key。"""
+        prefix = str(signature.get("prefix") or "")
+        if prefix:
+            return prefix + filename
+        key = str(signature.get("key") or "")
+        if not key:
+            raise YongfengUploadError("上传签名缺少可用的对象路径")
+        return key
+
+    def find_dataset_video(self, dataset_id: int, filename: str) -> Optional[Dict[str, Any]]:
+        """按视频文件名精确查找数据仓记录。找不到返回 None。"""
+        body = self._get(
+            f"devel/datasets/{dataset_id}/videos/",
+            params={
+                "namespace": self.cfg.namespace,
+                "page": 1,
+                "page_size": 20,
+                "search": filename,
+            },
+        )
+        items = body.get("data") or []
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("name") or "") == filename:
+                return item
+        return None
 
     def put_zip_to_minio(self, signature: Dict[str, str], zip_path: Path) -> None:
         """用 STS 临时密钥把 zip 直传 MinIO（AWS SigV4），带超时监督。
@@ -1038,7 +1149,9 @@ class AthenaClient:
 def _dataset_id_for_name(client: AthenaClient, dataset_name: str) -> Optional[int]:
     dataset_id = _fixed_dataset_id(dataset_name)
     if dataset_id is None:
-        return client.search_dataset_id(dataset_name)
+        raise YongfengUploadError("目标不在永锋上传清单内")
+    if str(client.cfg.namespace) != "1":
+        raise YongfengUploadError("永锋数据集必须使用 namespace=1")
     detail = client.get_dataset(dataset_id)
     if detail is None:
         raise YongfengUploadError(f"固定数据集 id={dataset_id} 在平台上不存在，未上传")
@@ -1052,13 +1165,17 @@ def _dataset_id_for_name(client: AthenaClient, dataset_name: str) -> Optional[in
     return dataset_id
 
 
-def upload_one_zip(plan: ZipPlan, client: AthenaClient) -> UploadItem:
+def upload_one_zip(
+    plan: ZipPlan, client: AthenaClient, *, verified_dataset_id: Optional[int] = None
+) -> UploadItem:
     """核对目标入口，只提交尚未存在的图片，等待导入完成。"""
     check_cancelled()
     item = UploadItem(zip=str(plan.zip_path), dataset_name=plan.dataset_name)
     zip_path = plan.zip_path
     try:
-        dataset_id = _dataset_id_for_name(client, plan.dataset_name)
+        dataset_id = verified_dataset_id
+        if dataset_id is None:
+            dataset_id = _dataset_id_for_name(client, plan.dataset_name)
     except (YongfengUploadError, requests.RequestException) as exc:
         item.status = "failed"
         item.message = f"数据集校验失败，未上传：{exc}"
@@ -1173,6 +1290,7 @@ def upload_day_zips(
     client: Optional[AthenaClient] = None,
     blocked_datasets: Optional[Dict[str, int]] = None,
     deferred: Optional[List[PendingRetry]] = None,
+    allowed_paths=None,
 ) -> Dict[str, Any]:
     """上传一个日期目录 datasets/ 里的 zip（第一轮）。失败不中断，逐条汇总。
 
@@ -1186,13 +1304,13 @@ def upload_day_zips(
     check_cancelled()
     if client is None:
         with closing(AthenaClient()) as owned:
-            return upload_day_zips(day_dir, owned, blocked_datasets, deferred)
+            return upload_day_zips(day_dir, owned, blocked_datasets, deferred, allowed_paths)
     blocked = blocked_datasets if blocked_datasets is not None else {}
     deferred = deferred if deferred is not None else []
     datasets_dir = day_dir / "datasets"
     # 成功记录只做完整性检查。即使 ZIP 同名，也必须去平台核对实际图片。
     _load_uploaded_names(datasets_dir)
-    plans = plan_day_zips(datasets_dir)
+    plans = plan_day_zips(datasets_dir, allowed_paths)
     # 上一轮超时未确认的任务：先问平台，成功则补记 uploaded.txt
     unresolved = _reconcile_pending(client, datasets_dir)
     pending = _load_pending(datasets_dir) if unresolved else {}
@@ -1573,6 +1691,7 @@ def iter_upload_zips_for_dates(
     output_dir: str,
     dates: Optional[List[str]] = None,
     client: Optional[AthenaClient] = None,
+    *, allowed_paths=None,
 ):
     """上传编排生成器：每完成一天首轮 yield day 事件，最后 yield done。
 
@@ -1584,11 +1703,11 @@ def iter_upload_zips_for_dates(
         if client is None:
             client = AthenaClient()
             stack.callback(client.close)
-        yield from _iter_upload_zips_for_dates(output_dir, dates, client)
+        yield from _iter_upload_zips_for_dates(output_dir, dates, client, allowed_paths)
 
 
 def _iter_upload_zips_for_dates(
-    output_dir: str, dates: Optional[List[str]], client: AthenaClient,
+    output_dir: str, dates: Optional[List[str]], client: AthenaClient, allowed_paths=None,
 ):
     root = Path(output_dir).expanduser()
     if not dates:
@@ -1618,7 +1737,7 @@ def _iter_upload_zips_for_dates(
             yield {"type": "day", "day_report": day_report}
             continue
         day_report = upload_day_zips(
-            day_dir, client=client, blocked_datasets=blocked_datasets, deferred=deferred
+            day_dir, client=client, blocked_datasets=blocked_datasets, deferred=deferred, allowed_paths=allowed_paths
         )
         _append_upload_log(root, f"【{date}】首轮\n" + "\n".join(day_report["lines"]))
         for it in day_report["items"]:
