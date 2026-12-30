@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="在 BriefMe 中批量复核盛隆废钢原图，导出分类包，再查看审核回流和模型更新结果。">
+  <title>盛隆废钢原图复核与模型更新 · BriefMe</title>
+  <style>
+    :root {
+      --ink: #0c2944;
+      --muted: #506880;
+      --line: #cfdee8;
+      --green: #006e60;
+      --mint: #e1f5ef;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #f5f8fb;
+      color: var(--ink);
+      font: 16px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    a { color: inherit; text-decoration: none; }
+    a:focus-visible, button:focus-visible, video:focus-visible {
+      outline: 3px solid #2367b0;
+      outline-offset: 3px;
+    }
+    main, .top {
+      width: min(1480px, 91vw);
+      margin: auto;
+    }
+    header { background: white; border-bottom: 1px solid var(--line); }
+    .top, .brand, .links, .links a, .section-title, .bar, .meta, .note {
+      display: flex;
+      align-items: center;
+    }
+    .top { min-height: 72px; justify-content: space-between; gap: 10px; }
+    .brand { gap: 11px; font-size: 23px; font-weight: 750; letter-spacing: -0.7px; }
+    .brand span {
+      padding-left: 18px;
+      margin-left: 6px;
+      border-left: 1px solid var(--line);
+      color: var(--muted);
+      font-weight: 550;
+      font-size: 15px;
+      letter-spacing: 0.06em;
+    }
+    .links { gap: 26px; font-size: 14px; color: var(--muted); }
+    .links a { gap: 7px; min-height: 44px; font-weight: 550; }
+    .links a:hover { color: var(--green); text-decoration: underline; text-underline-offset: 4px; }
+    .links a:last-child { color: var(--green); }
+    .section-title {
+      gap: 10px 24px;
+      margin: clamp(24px, 4.1vh, 52px) 0 25px;
+      justify-content: space-between;
+      flex-wrap: wrap;
+    }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: clamp(26px, 2.55vw, 42px); line-height: 1.33; font-weight: 680; }
+    .meta { font-size: 14px; color: var(--muted); gap: 12px; }
+    .meta span + span::before {
+      content: "";
+      display: inline-block;
+      background: #8c9fb1;
+      width: 3px;
+      height: 3px;
+      margin: 4px 12px 4px 0;
+      border-radius: 50%;
+    }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(298px, 26%); gap: 24px; }
+    .stage { min-width: 0; }
+    .screen {
+      position: relative;
+      overflow: hidden;
+      background: var(--ink);
+      border-radius: 15px;
+      box-shadow: 0 8px 24px #09263c0d;
+      aspect-ratio: 16/9;
+    }
+    video { display: block; width: 100%; height: 100%; }
+    .start {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    .start:focus-visible { outline-offset: -5px; outline-color: #72efd2; }
+    .start:hover { box-shadow: inset 0 0 0 3px #50ddb6; border-radius: 15px; }
+    .note { gap: 10px; padding: 17px 0 0; font-size: 14px; color: var(--muted); align-items: flex-start; }
+    .note svg { flex-shrink: 0; margin-top: 2px; }
+    .chapters {
+      align-self: start;
+      padding: 4px 12px 12px;
+      border: 1px solid var(--line);
+      background: white;
+      border-radius: 15px;
+    }
+    .bar { justify-content: space-between; padding: 14px 10px 13px; }
+    h2 { font-size: 18px; font-weight: 650; }
+    .bar a { color: var(--green); font-size: 14px; padding: 6px 2px; }
+    .bar a:hover { text-decoration: underline; }
+    .list { display: grid; gap: 3px; }
+    .list a {
+      position: relative;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: baseline;
+      gap: 4px 15px;
+      border-radius: 8px;
+      padding: clamp(10px, 1.1vw, 17px) 12px;
+    }
+    .list a:hover { background: #f2f6fb; }
+    .list [aria-current] { background: var(--mint); color: var(--green); }
+    .list [aria-current]::before {
+      content: "";
+      position: absolute;
+      width: 3px;
+      top: 18%;
+      bottom: 18%;
+      left: 0;
+      background: var(--green);
+      border-radius: 5px;
+    }
+    time { font: 600 14px/1.4 ui-monospace, "SFMono-Regular", Consolas, monospace; color: var(--green); }
+    strong { font-size: 16px; font-weight: 650; }
+    small { display: block; grid-column: 2; font-size: 13px; color: var(--muted); }
+    .cases {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin: 32px 0 48px;
+      border-top: 1px solid var(--line);
+      padding-top: 22px;
+    }
+    .cases a { padding: 4px 0; }
+    .cases a + a { border-left: 1px solid var(--line); padding-left: 28px; }
+    .cases time { margin-right: 16px; }
+    .cases strong::after { content: " →"; color: var(--green); }
+    .cases a:hover strong, .cases a[aria-current] strong { color: var(--green); }
+    .cases p { text-wrap: pretty; }
+    .cases p { font-size: 14px; margin-top: 7px; color: var(--muted); }
+    .notice { padding: 12px 0; color: #994329; }
+    .notice a { text-decoration: underline; }
+    @media (max-width: 1070px) {
+      .layout { gap: 16px; grid-template-columns: minmax(0, 1fr) 274px; }
+      .bar { padding: 8px 6px; }
+      .list a { padding: 8px; gap: 2px 10px; }
+      .chapters { padding: 5px 8px 9px; }
+    }
+    @media (max-width: 880px) {
+      .layout { grid-template-columns: 1fr; gap: 20px; }
+      .section-title { margin: 22px 0 18px; }
+      .list { grid-template-columns: 1fr 1fr; }
+      .list a { padding: 10px; }
+      .note { padding-top: 12px; }
+      .cases { margin-top: 22px; gap: 17px; }
+      .cases a + a { padding-left: 18px; }
+      .top { min-height: 64px; }
+    }
+    @media (max-width: 620px) {
+      .brand { font-size: 20px; gap: 7px; }
+      .brand span, .links svg { display: none; }
+      .links { gap: 14px; }
+      .section-title { gap: 7px; }
+      h1 { font-size: clamp(20px, 5.6vw, 27px); }
+      .meta, .links, .note { font-size: 13px; }
+      .list, .cases { grid-template-columns: 1fr; }
+      .screen, .start:hover { border-radius: 9px; }
+      .cases a + a { border: none; padding-left: 0; }
+      .cases time { margin-right: 9px; }
+      .list a { gap: 2px 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="top">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#0c2944"/>
+          <g stroke="#87f0d6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6.5" y="7.3" width="8" height="6.1" rx="1.4"/>
+            <rect x="17.5" y="18.6" width="8" height="6.1" rx="1.4"/>
+            <path d="M14.5 10.3h5.2q1.8 0 1.8 1.8v6.5m-4 3h-5.2q-1.8 0-1.8-1.8v-6.5"/>
+          </g>
+        </svg>
+        BriefMe <span>操作演示</span>
+      </div>
+      <div class="links">
+        <a href="shenglong-review.zh-CN.srt" download>
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <rect x="1.5" y="3.5" width="17" height="13" rx="2"/><path d="M4 10h4m2 0h6M4 13h7m2 0h3"/>
+          </svg>
+          旁白字幕
+        </a>
+        <a href="shenglong-review.mp4" download>
+          <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 2v10m-4-4 4 4 4-4M3 13v3q0 1 1 1h12q1 0 1-1v-3"/>
+          </svg>
+          <span>下载视频</span>
+        </a>
+      </div>
+    </div>
+  </header>
+  <main>
+    <div class="section-title">
+      <h1>盛隆废钢原图复核与模型更新</h1>
+      <p class="meta"><span>01:28</span><span>1080p</span><span>普通话旁白</span><span>中文字幕</span></p>
+    </div>
+    <div class="layout">
+      <div class="stage">
+        <div class="screen">
+          <video controls playsinline preload="metadata" poster="shenglong-review.jpg"
+                 src="shenglong-review.mp4" aria-label="盛隆废钢原图复核与模型更新" aria-describedby="about">
+            <a href="shenglong-review.mp4">打开 MP4 视频</a>
+          </video>
+          <button hidden type="button" class="start" aria-label="播放演示"></button>
+        </div>
+        <div class="notice" role="status" hidden>浏览器无法播放，请<a href="shenglong-review.mp4" download>下载视频</a>后用本机播放器打开。</div>
+        <p id="about" class="note">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="8"/><path d="M10 9.5V14m0-8v.4"/>
+          </svg>
+          在独立测试环境中录制。车斗画面采用三维示意图，审核意见为模拟数据，不能据此推算现场准确率。
+        </p>
+      </div>
+      <nav class="chapters" aria-label="视频章节">
+        <div class="bar"><h2>操作步骤</h2><a href="#t=0">从头播放</a></div>
+        <div class="list">
+          <a href="#t=4"><time datetime="PT4S">00:04</time><strong>本地初筛</strong><small>选好原图路径，打开复核页</small></a>
+          <a href="#t=17.5"><time datetime="PT17.5S">00:18</time><strong>批量复核</strong><small>全选本页，留下需要的两张</small></a>
+          <a href="#t=33.7"><time datetime="PT33.7S">00:34</time><strong>检查误选和漏选</strong><small>移出拍偏的图，补回漏选的图</small></a>
+          <a href="#t=41.5"><time datetime="PT41.5S">00:42</time><strong>确认导出</strong><small>核对每天的数量，生成分类包</small></a>
+          <a href="#t=53.5"><time datetime="PT53.5S">00:54</time><strong>审核回流</strong><small>查看改判原图和训练条件</small></a>
+          <a href="#t=65"><time datetime="PT65S">01:05</time><strong>查看后台训练</strong><small>关闭 BriefMe，电脑保持开机</small></a>
+        </div>
+      </nav>
+    </div>
+    <nav class="cases" aria-label="两次独立测试的结果">
+      <a href="#t=72.5"><time datetime="PT72.5S">01:13</time><strong>测试 A · 保留原模型</strong>
+        <p>验证时，误收从 2 张降至 0 张，误剔却从 2 张增至 4 张。这次训练的版本没有启用。</p>
+      </a>
+      <a href="#t=77.35"><time datetime="PT77.35S">01:17</time><strong>独立测试 B · 启用新版本</strong>
+        <p>下一批使用新模型。复核页显示训练完成时间、耗时和下一轮还缺的样本数。</p>
+      </a>
+    </nav>
+    <noscript>可以用视频自带的进度条跳到上面标出的时间。</noscript>
+  </main>
+  <script>
+    if (location.protocol === 'file:') {
+      document.querySelector('.links a:last-child span').textContent = '打开视频';
+      document.querySelectorAll('.links a').forEach(link => {
+        link.removeAttribute('download');
+        link.target = '_blank';
+        link.rel = 'noopener';
+      });
+    }
+    const player = document.querySelector('video');
+    const start = document.querySelector('.start');
+    const screen = document.querySelector('.screen');
+    const cueLinks = [...document.querySelectorAll('a[href^="#t="]')];
+    const seconds = link => Number(link.hash.slice(3));
+    const errorMessage = document.querySelector('.notice');
+    const links = cueLinks.slice(1);
+    function markChapter() {
+      const t = player.currentTime + 0.02;
+      links.forEach((link, i) => {
+        const active = t >= seconds(link) && (!links[i + 1] || t < seconds(links[i + 1]));
+        if (active) link.setAttribute('aria-current', 'step');
+        else link.removeAttribute('aria-current');
+      });
+    }
+    function reportError() {
+      start.hidden = true;
+      player.controls = true;
+      errorMessage.hidden = false;
+    }
+    function playAt(t) {
+      start.hidden = true;
+      player.controls = true;
+      if (t !== undefined) player.currentTime = t;
+      markChapter();
+      player.play().catch(() => {
+        if (player.error) reportError();
+      });
+    }
+    player.addEventListener('error', reportError);
+    player.addEventListener('timeupdate', markChapter);
+    player.addEventListener('seeked', markChapter);
+    player.addEventListener('ended', () => {
+      start.hidden = false;
+      player.controls = false;
+      player.load();
+      links.forEach(link => link.removeAttribute('aria-current'));
+    });
+    start.addEventListener('click', () => playAt());
+    cueLinks.forEach(link => link.addEventListener('click', event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      playAt(seconds(link));
+      const rect = screen.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > innerHeight) screen.scrollIntoView({ block: 'center' });
+    }));
+    const jump = cueLinks.find(link => link.hash === location.hash);
+    if (player.error) reportError();
+    else if (jump) {
+      player.currentTime = seconds(jump);
+      markChapter();
+    } else {
+      start.hidden = false;
+      player.controls = false;
+    }
+  </script>
+</body>
+</html>

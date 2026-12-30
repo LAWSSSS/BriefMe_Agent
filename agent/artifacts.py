@@ -444,6 +444,20 @@ def commit_run(session: Dict[str, Any], run: RunRecord) -> None:
         save_artifact_history([data, *persisted])
 
 
+def update_finished_run(run_id: str, edit) -> bool:
+    """将后续交互产生的文件登记到原任务，不改变当前对话或历史顺序。"""
+    with _HISTORY_LOCK:
+        runs = load_artifact_history()
+        for i, item in enumerate(runs):
+            if item.get("run_id") == run_id and item.get("status") == "success":
+                run = run_from_dict(item)
+                edit(run)
+                runs[i] = run.to_dict()
+                save_artifact_history(runs)
+                return any(r == runs[i] for r in load_artifact_history())
+    return False
+
+
 def artifact_files(run: Dict[str, Any], *, limit: Optional[int] = None) -> List[str]:
     paths = [
         item["path"]

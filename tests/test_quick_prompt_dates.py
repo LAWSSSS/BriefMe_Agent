@@ -9,6 +9,7 @@ from agent.image_download_route import (
     is_binxin_multilabel_pack,
     is_dual_plant_image_or_pack_request,
     is_shenglong_image_download,
+    mentions_shenglong_screen,
     is_shenglong_multilabel_pack,
     is_yongfeng_dataset_upload,
     is_yongfeng_image_download,
@@ -178,8 +179,15 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
     sl_orig = prompts["盛隆钢铁"]["检判原图下载"]
     assert list(sl_orig.keys()) == [
         "下载检判原图并上传金睛",
-        "筛图后打包多标签（全部日期）",
-        "筛图后打包多标签（指定日期）",
+        "下载并初筛，人工复核后导出",
+        "本地初筛并复核（指定日期）",
+        "本地初筛并复核（全部日期）",
+        "下载并自动筛图打包（指定日期）",
+        "本地自动筛图打包（指定日期）",
+        "本地自动筛图打包（全部日期）",
+        "只筛图（指定日期）",
+        "人工筛图后打包多标签（全部日期）",
+        "人工筛图后打包多标签（指定日期）",
     ]
     sl_scrap = prompts["盛隆钢铁"]["废钢检判"]
     assert sl_scrap == {"单周期检判报表": f"导出 {expected_end} 的【盛隆】废钢检判报表"}
@@ -215,9 +223,15 @@ def test_all_quick_prompts_hit_exact_expected_route():
     # 盛隆原图下载与筛图后打包
     sl = prompts["盛隆钢铁"]["检判原图下载"]
     assert is_shenglong_image_download(sl["下载检判原图并上传金睛"])
-    assert is_shenglong_multilabel_pack(sl["筛图后打包多标签（全部日期）"])
-    assert is_shenglong_multilabel_pack(sl["筛图后打包多标签（指定日期）"])
-    assert not is_shenglong_image_download(sl["筛图后打包多标签（全部日期）"])
+    assert not mentions_shenglong_screen(sl["下载检判原图并上传金睛"])
+    for name, prompt in sl.items():
+        if name.startswith(("下载并", "本地", "只筛图")):
+            assert mentions_shenglong_screen(prompt), name
+            assert not is_shenglong_image_download(prompt), name
+            assert not is_shenglong_multilabel_pack(prompt), name
+    assert is_shenglong_multilabel_pack(sl["人工筛图后打包多标签（全部日期）"])
+    assert is_shenglong_multilabel_pack(sl["人工筛图后打包多标签（指定日期）"])
+    assert not is_shenglong_image_download(sl["人工筛图后打包多标签（全部日期）"])
 
     # 任何快捷指令都不能触发多厂冲突或模糊打包反问
     for proj, businesses in prompts.items():
