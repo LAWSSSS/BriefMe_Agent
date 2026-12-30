@@ -24,13 +24,11 @@ from agent.credentials import (
     SAIDI_BINXIN,
     SHENGLONG_SCRAP,
     VerifyResult,
-    YONGFENG_PACKING,
     YONGFENG_SCRAP,
     YONGFENG_SINTER_ANALYSIS,
     YONGFENG_UPLOAD,
     verify_yongfeng_sinter_visual,
 )
-from agent.data_fetcher import VisionAPIClient
 from agent.scrap.client import ScrapAuthError, ScrapClient
 from agent.shenglong.client import ShenglongClient
 from agent.shenglong.downloader import (
@@ -42,7 +40,6 @@ from agent.yongfeng import client as yf_sinter_client
 from agent.yongfeng.downloader import (
     download_truck_images as yf_download_truck_images,
 )
-from agent.yongfeng.scrap_align import iter_align_manual
 from agent.yongfeng.scrap_client import LOGIN_RETRIES as YF_LOGIN_RETRIES, YongfengScrapClient
 from agent.yongfeng.scrap_models import YongfengRecord
 from agent.yongfeng.scrap_uploader import (
@@ -657,8 +654,8 @@ def test_yongfeng_uploader_auth_propagation_and_cancellation(tmp_path: Path):
         def __init__(self):
             self.cfg = settings.yongfeng_upload
 
-        def search_dataset_id(self, name):
-            return 42
+        def get_dataset(self, did):
+            return {"name": "永锋-重废1", "namespace": 1, "id": did}
 
         def find_running_import_job(self, did):
             return None
@@ -712,7 +709,7 @@ def test_yongfeng_uploader_auth_propagation_and_cancellation(tmp_path: Path):
             upload_day_zips(tmp_path / "2026-12-01", client=_AuthFailJobClient())
 
 
-def test_scrap_and_packing_clients_and_sinter_verifier_auth_classification():
+def test_scrap_client_and_sinter_verifier_auth_classification():
     # ScrapClient: 业务 code="401" 重登后仍失效 -> 抛 ScrapAuthError，build_daily_stats 不吞
     sc = ScrapClient(employee_id="u", password="p")
     sc._sa_token = "t"
@@ -726,20 +723,6 @@ def test_scrap_and_packing_clients_and_sinter_verifier_auth_classification():
             sc._request_authed("GET", "http://mock/fcs")
     finally:
         sc.close()
-
-    # VisionAPIClient: 持续未登录抛 CredentialAuthError(YONGFENG_PACKING)，不静默返回 []
-    vc = VisionAPIClient()
-    vc._logged_in = True
-    vc._ensure_login = lambda: None
-    vc._client.post = lambda *a, **kw: _MockResp(
-        status_code=200, json_data={"success": False, "code": "401", "message": "未登录"}
-    )
-    try:
-        with pytest.raises(CredentialAuthError) as exc_p:
-            vc.get_history_records("2026-12-01")
-        assert exc_p.value.system_id == YONGFENG_PACKING
-    finally:
-        vc._client.close()
 
     # verify_yongfeng_sinter_visual: HTTP 502 不应标为 is_auth_error=True
     class _FakeHttpxClient:
@@ -766,10 +749,10 @@ def test_scrap_and_packing_clients_and_sinter_verifier_auth_classification():
         creds_mod._http_client = orig
 
 
-def test_ui_upload_and_align_precheck_set_pending_auth_with_reason(
+def test_ui_upload_precheck_set_pending_auth_with_reason(
     tmp_path: Path, monkeypatch
 ):
-    """验证 UI 的 upload_yongfeng_handler 与 align_manual_handler 缺凭证时不报 NameError/TypeError。"""
+    """验证 UI 的 upload_yongfeng_handler 缺凭证时不报 NameError/TypeError。"""
     cred_file = tmp_path / "creds.json"
     monkeypatch.setenv("BRIEFME_CREDENTIALS_PATH", str(cred_file))
     monkeypatch.setattr(
@@ -812,7 +795,6 @@ def test_ui_upload_and_align_precheck_set_pending_auth_with_reason(
                 hist1,
                 sess1,
                 str(tmp_path),
-                None,
                 "永锋钢铁",
                 "废钢检判",
                 "",
@@ -825,37 +807,3 @@ def test_ui_upload_and_align_precheck_set_pending_auth_with_reason(
     assert pending1["systems"] == [YONGFENG_UPLOAD]
     assert pending1["tool_name"] == "upload_yongfeng_datasets"
     assert pending1["reason"]
-
-    # 2. 永锋人工对齐预检（同样通过 SyncToAsyncIterator 驱动）
-    manual_xlsx = tmp_path / "manual.xlsx"
-    manual_xlsx.write_bytes(b"PK\x03\x04dummy")
-    sess2 = {"vpn_state": "unknown", "messages": []}
-    hist2 = [{"role": "user", "content": f"对齐【永锋】废钢视觉质检实绩和人工检判结果 {manual_xlsx}"}]
-    frames2 = asyncio.run(
-        _collect_via_gradio(
-            route_fn(
-                "",
-                hist2,
-                sess2,
-                str(tmp_path),
-                str(manual_xlsx),
-                "永锋钢铁",
-                "废钢检判",
-                "",
-            )
-        )
-    )
-    final_sess2 = frames2[-1][2]
-    pending2 = final_sess2.get("pending_auth")
-    assert pending2 is not None
-    assert pending2["systems"] == [YONGFENG_SCRAP]
-    assert pending2["tool_name"] == "yongfeng_align_scrap_manual"
-    assert pending2["reason"]
-
-
-def test_yongfeng_align_respects_cancellation(tmp_path: Path):
-    cancel_ev = threading.Event()
-    with cancellation_scope(cancel_ev):
-        cancel_ev.set()
-        with pytest.raises(TaskCancelled):
-            list(iter_align_manual(str(tmp_path / "nonexistent.xlsx")))

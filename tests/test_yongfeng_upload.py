@@ -87,19 +87,18 @@ def test_plan_day_zips_routes_by_material_prefix():
         assert len(plans) == 5
         first = by_name["重废1_01边缘分割数据集.zip"]
         alternate = by_name["重废1_99实例分割数据集.zip"]
-        assert first.dataset_name == alternate.dataset_name == "永锋-重废1"
+        assert first.dataset_name == "永锋-重废1边缘标注"
         assert not first.skip
-        assert alternate.skip and "同料型" in alternate.reason
-        # 分类固定映射
+        assert not alternate.skip and alternate.dataset_name == "永锋-重废1"
+        # 分类包保留在本地
         cls = by_name[CLASSIFICATION_ZIP_NAME]
-        assert not cls.skip and cls.dataset_name == "永锋-废钢分类"
+        assert cls.skip
         # 杂质：固定平台入口（不含「永锋-」前缀）
         impurity = by_name[IMPURITY_ZIP_NAME]
         assert not impurity.skip
         assert impurity.dataset_name == settings.yongfeng_upload.impurity_dataset_name
-        # 平均料型：平台没有对应入口，计划阶段直接跳过
         avg = by_name["平均料型_实例分割数据集.zip"]
-        assert avg.skip and "平均料型" in avg.reason
+        assert not avg.skip and avg.dataset_name == "永锋-平均料型"
     print("plan_day_zips material prefix OK")
 
 
@@ -136,7 +135,7 @@ def test_plan_day_zips_skips_empty_and_corrupt():
         empty.write_bytes(b"")
         corrupt = datasets / "重废1_实例分割数据集.zip"
         corrupt.write_bytes(b"not-a-zip")
-        ok = _mkzip(datasets, "废钢分类数据集.zip")
+        ok = _mkzip(datasets, "废钢杂质数据集.zip")
         plans = plan_day_zips(datasets)
         by_name = {p.zip_path.name: p for p in plans}
         assert by_name[empty.name].skip and "空 zip" in by_name[empty.name].reason
@@ -188,6 +187,8 @@ class _FakeClient(AthenaClient):
         from config.settings import settings as _settings
 
         self.cfg = replace(_settings.yongfeng_upload, job_poll_interval=0)
+        self._refresh_token = ""
+        self._token_obtained_at = 0.0
         self.dataset_id = dataset_id
         self.dataset_ids = dataset_ids or {}
         self.statuses = list(statuses or [2, 3])
@@ -213,6 +214,8 @@ class _FakeClient(AthenaClient):
             28426: {"id": 28426, "name": "永锋-统料1", "namespace": self.cfg.namespace},
             28427: {"id": 28427, "name": "永锋-统料2", "namespace": self.cfg.namespace},
         }
+        for name, target in upload._DEFAULT_FIXED_DATASET_IDS.items():
+            self.dataset_details[target] = {"id": target, "name": name, "namespace": 1}
 
     def search_dataset_id(self, dataset_name: str) -> Optional[int]:
         self.calls.append(f"search:{dataset_name}")
@@ -287,12 +290,12 @@ def test_upload_one_zip_success_flow():
         client = _FakeClient(dataset_id=42, statuses=[2, 3])
         item = upload_one_zip(plan, client)
         assert item.status == "uploaded"
-        assert item.dataset_id == 42
+        assert item.dataset_id == 28422
         assert item.job_id == 1001
-        assert client.calls[0] == "search:永锋-重废1"
-        assert client.calls.index("busy:42") < client.calls.index("signature:42")
-        assert next(i for i, c in enumerate(client.calls) if c.startswith("list:42:")) < client.calls.index("put")
-        assert client.calls.index("put") < client.calls.index("job:42:tmp/uploads/datasets/abc123")
+        assert client.calls[0] == "dataset:28422"
+        assert client.calls.index("busy:28422") < client.calls.index("signature:28422")
+        assert next(i for i, c in enumerate(client.calls) if c.startswith("list:28422:")) < client.calls.index("put")
+        assert client.calls.index("put") < client.calls.index("job:28422:tmp/uploads/datasets/abc123")
         # 无标注模式：options 里不允许出现 annotation_format
         assert client.job_payload["config"]["options"] == {"mode": 1}
         assert "annotation_format" not in client.job_payload["config"]["options"]
@@ -307,11 +310,12 @@ def test_upload_one_zip_fails_when_dataset_missing():
         plan = plan_day_zips(datasets)[0]
         assert not plan.skip
         client = _FakeClient(dataset_id=None)
+        client.dataset_details.pop(28423)
         item = upload_one_zip(plan, client)
         assert item.status == "failed"
-        assert "平台上没有数据集" in item.message
+        assert "不存在" in item.message
         # 未发生任何直传/建任务
-        assert client.calls == ["search:永锋-重废2"]
+        assert client.calls == ["dataset:28423"]
     print("upload_one_zip missing dataset OK")
 
 
@@ -325,10 +329,10 @@ def test_upload_zips_for_dates_aggregates():
         (root / "2026-09-02").mkdir()  # 无 datasets/
         result = upload_zips_for_dates(str(root), dates=["2026-09-01", "2026-09-02"], client=_FakeClient())
         assert result["uploaded"] == 2
-        assert result["skipped"] == 1  # 同料型只选一个压缩包
+        assert result["skipped"] == 1  # 分类不上传
         assert result["failed"] == 1  # 09-02 无 datasets 目录
         text = result["summary_text"]
-        assert "永锋-废钢分类" in text
+        assert "永锋-重废1边缘标注" in text
         assert "永锋-重废1" in text
         assert "2026-09-02" in text
         assert text.count("导入成功") == 2
@@ -344,7 +348,7 @@ def test_unconfirmed_pending_is_not_reported_as_success():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         path = _mkzip(root / "2026-09-01" / "datasets", "重废1_实例分割数据集.zip")
-        _record_pending(path, "永锋-重废1", 555, 42)
+        _record_pending(path, "永锋-重废1", 555, 28422)
 
         class UnknownClient(_FakeClient):
             def get_job_status(self, job_id):
@@ -372,7 +376,7 @@ def test_waiting_pending_job_is_not_reuploaded():
         root = Path(td)
         folder = root / "2026-09-01" / "datasets"
         path = _mkzip(folder, "重废1_实例分割数据集.zip")
-        _record_pending(path, "永锋-重废1", 555, 42)
+        _record_pending(path, "永锋-重废1", 555, 28422)
         client = _FakeClient(statuses=[1])
         result = upload_zips_for_dates(str(root), dates=["2026-09-01"], client=client)
         assert result["failed"] == 1
@@ -474,9 +478,8 @@ def test_upload_one_zip_light_uses_fixed_id():
         _mkzip(datasets, "轻薄料_边缘分割数据集.zip")
         plans = plan_day_zips(datasets)
         chosen = [p for p in plans if not p.skip]
-        assert len(chosen) == 1
-        plan = chosen[0]
-        assert plan.zip_path.name == "轻薄料_实例分割数据集.zip"
+        assert {p.dataset_name for p in chosen} == {"永锋-轻薄料", "永锋-轻薄料边缘标注"}
+        plan = next(p for p in chosen if p.dataset_name == "永锋-轻薄料")
         assert plan.dataset_name == "永锋-轻薄料"
         client = _FakeClient(dataset_id=999, statuses=[2, 3])
         item = upload_one_zip(plan, client)
@@ -590,7 +593,7 @@ def test_same_dataset_entry_defers_when_stuck():
         _mkzip(d1, "重废1_实例分割数据集.zip")
         d2 = root / "2026-09-02" / "datasets"
         _mkzip(d2, "重废1_实例分割数据集.zip")
-        _mkzip(d2, "废钢分类数据集.zip")
+        _mkzip(d2, "废钢杂质数据集.zip")
         client = _StuckClient()
         blocked: Dict[str, int] = {}
         deferred: List = []
@@ -607,8 +610,8 @@ def test_same_dataset_entry_defers_when_stuck():
         assert by_name["重废1_实例分割数据集.zip"]["status"] == "retry_pending"
         assert "入口被未完成任务 1001 占用" in by_name["重废1_实例分割数据集.zip"]["message"]
         assert "search:永锋-重废1" not in client.calls[1:]  # 没有再搜索/直传
-        # 不同入口（永锋-废钢分类）不受影响，正常上传成功
-        assert by_name["废钢分类数据集.zip"]["status"] == "uploaded"
+        # 不同入口（永锋废钢杂质分割）不受影响，正常上传成功
+        assert by_name["废钢杂质数据集.zip"]["status"] == "uploaded"
         assert len(deferred) == 2
         assert deferred[1].own_job is False and deferred[1].blocking_job_id == 1001
     print("same-dataset entry defer OK")
@@ -634,7 +637,7 @@ def test_retry_round_leaves_own_job_running():
     with tempfile.TemporaryDirectory() as td:
         root = P(td)
         _mkzip(root / "2026-09-01" / "datasets", "重废1_实例分割数据集.zip")
-        _mkzip(root / "2026-09-02" / "datasets", "废钢分类数据集.zip")
+        _mkzip(root / "2026-09-02" / "datasets", "废钢杂质数据集.zip")
         client = _StuckStillRunningClient()
         result = upload_zips_for_dates(
             str(root), dates=["2026-09-01", "2026-09-02"], client=client
@@ -672,19 +675,19 @@ def test_retry_round_rechecks_own_job_and_recovers():
         root = P(td)
         _mkzip(root / "2026-09-01" / "datasets", "重废1_实例分割数据集.zip")
         _mkzip(root / "2026-09-02" / "datasets", "重废1_实例分割数据集.zip", "day-two-material.jpg")
-        _mkzip(root / "2026-09-02" / "datasets", "废钢分类数据集.zip", "day-two-classification.jpg")
+        _mkzip(root / "2026-09-02" / "datasets", "废钢杂质数据集.zip", "day-two-classification.jpg")
         client = _RecoveredClient()
         result = upload_zips_for_dates(
             str(root), dates=["2026-09-01", "2026-09-02"], client=client
         )
-        assert result["uploaded"] == 3  # 09-01 重废1(重查) + 09-02 重废1(重传) + 09-02 分类
+        assert result["uploaded"] == 3  # 09-01 重废1(重查) + 09-02 重废1(重传) + 09-02 杂质
         assert result["failed"] == 0
         text = result["summary_text"]
         assert "重查确认已导入成功" in text
         assert "重试导入成功" in text
         assert "【统一重试】" not in text
         assert text.count("⏳") == 0  # 最终总结不含首轮暂存行
-        # 09-01 的重废1 没有重传：put 次数 = 09-01首轮 + 09-02分类 + 09-02重废1重试 = 3
+        # 09-01 的重废1 没有重传：put 次数 = 09-01首轮 + 09-02杂质 + 09-02重废1重试 = 3
         assert client.calls.count("put") == 3
     print("retry recheck own job OK")
 
@@ -775,7 +778,7 @@ def test_pending_record_recovers_across_runs():
         datasets = root / "2026-09-01" / "datasets"
         z = _mkzip(datasets, "重废1_实例分割数据集.zip")
         # 模拟上一轮：已建任务 555，但 wait 超时未写 uploaded.txt
-        _record_pending(z, "永锋-重废1", 555, 42)
+        _record_pending(z, "永锋-重废1", 555, 28422)
 
         class _RecoverClient(_FakeClient):
             def get_job_status(self, job_id: int) -> Dict[str, Any]:
@@ -783,7 +786,7 @@ def test_pending_record_recovers_across_runs():
                 return {"status": 3, "duration": 1, "info": {"total": 1, "success": 1}}
 
         client = _RecoverClient(dataset_id=42)
-        client.imported_images[42] = {"test.jpg"}
+        client.imported_images[28422] = {"test.jpg"}
         result = upload_zips_for_dates(str(root), dates=["2026-09-01"], client=client)
         assert result["uploaded"] == 0
         assert result["skipped"] == 1
@@ -829,15 +832,15 @@ def test_success_record_and_platform_name_check_on_rerun():
     with tempfile.TemporaryDirectory() as td:
         root = P(td)
         d = root / "2026-09-01" / "datasets"
-        _mkzip(d, "废钢分类数据集.zip")
-        client = _FakeClient(dataset_id=42)
+        _mkzip(d, "重废1_实例分割数据集.zip")
+        client = _FakeClient(dataset_id=28422)
         r1 = upload_zips_for_dates(str(root), dates=["2026-09-01"], client=client)
         assert r1["uploaded"] == 1
         record = d / RECORD_FILE_NAME
         assert record.is_file()
         content = record.read_text(encoding="utf-8")
-        assert "废钢分类数据集.zip" in content
-        assert "永锋-废钢分类" in content
+        assert "重废1_实例分割数据集.zip" in content
+        assert "永锋-重废1" in content
         assert "任务 1001" in content
         # 重跑同一日期时已核实全部图片在平台
         r2 = upload_zips_for_dates(str(root), dates=["2026-09-01"], client=client)
@@ -851,7 +854,7 @@ def test_success_record_and_platform_name_check_on_rerun():
 
 def test_repacked_zip_only_sends_platform_missing_images(tmp_path):
     folder = tmp_path / "2026-09-01" / "datasets"
-    name = "废钢分类数据集.zip"
+    name = "重废1_实例分割数据集.zip"
     client = _FakeClient()
     _mkzip(folder, name, "old.jpg")
     assert upload_zips_for_dates(str(tmp_path), client=client)["uploaded"] == 1
@@ -860,7 +863,7 @@ def test_repacked_zip_only_sends_platform_missing_images(tmp_path):
     report = upload_zips_for_dates(str(tmp_path), client=client)
     assert report["uploaded"] == 1
     assert client.staged_images == {"added.jpg"}
-    assert client.imported_images[42] == {"old.jpg", "added.jpg"}
+    assert client.imported_images[28422] == {"old.jpg", "added.jpg"}
     assert upload_zips_for_dates(str(tmp_path), client=client)["skipped"] == 1
     assert client.calls.count("put") == 2
 
@@ -881,7 +884,7 @@ def test_first_upload_checks_platform_without_local_record(tmp_path):
     folder = tmp_path / "2026-09-01" / "datasets"
     _mkzip(folder, "重废1_补下的原图.zip", "already-imported.jpg", "new.jpg")
     client = _FakeClient()
-    client.imported_images[42] = {"already-imported.jpg"}
+    client.imported_images[28422] = {"already-imported.jpg"}
     assert not (folder / "uploaded.txt").exists()
 
     report = upload_zips_for_dates(str(tmp_path), client=client)
@@ -889,7 +892,7 @@ def test_first_upload_checks_platform_without_local_record(tmp_path):
     assert report["uploaded"] == 1
     assert client.staged_images == {"new.jpg"}
     assert client.calls.count("put") == 1
-    assert "list:42:" in client.calls
+    assert "list:28422:" in client.calls
 
 
 def test_same_material_zips_submit_once_and_other_material_uploads(tmp_path):
@@ -897,14 +900,14 @@ def test_same_material_zips_submit_once_and_other_material_uploads(tmp_path):
     _mkzip(folder, "重废Ⅱ_01边缘.zip", "shared.jpg", "other.jpg")
     _mkzip(folder, "重废Ⅱ_02实例.zip", "shared.jpg", "other.jpg")
     _mkzip(folder, "重废Ⅲ任意后缀.zip", "another-material.jpg")
-    client = _FakeClient(dataset_ids={"永锋-重废2": 42})
+    client = _FakeClient()
 
     report = upload_zips_for_dates(str(tmp_path), client=client)
 
-    assert report["uploaded"] == 2
-    assert report["skipped"] == 1
-    assert client.imported_images == {42: {"shared.jpg", "other.jpg"}, 28424: {"another-material.jpg"}}
-    assert client.calls.count("put") == 2
+    assert report["uploaded"] == 3
+    assert report["skipped"] == 0
+    assert client.imported_images == {28423: {"shared.jpg", "other.jpg"}, 28429: {"shared.jpg", "other.jpg"}, 28424: {"another-material.jpg"}}
+    assert client.calls.count("put") == 3
     items = report["days"][0]["items"]
     first_material = [item for item in items if item["dataset_name"] == "永锋-重废2"]
     assert [item["status"] for item in first_material].count("uploaded") == 1
@@ -915,7 +918,7 @@ def test_rechecks_platform_if_new_images_arrive_during_direct_upload(tmp_path):
     class ConcurrentPlatformChangeClient(_FakeClient):
         def put_zip_to_minio(self, signature, zip_path):
             super().put_zip_to_minio(signature, zip_path)
-            self.imported_images.setdefault(42, set()).add("20260901_newly-present.jpg")
+            self.imported_images.setdefault(28422, set()).add("20260901_newly-present.jpg")
 
     folder = tmp_path / "2026-09-01" / "datasets"
     _mkzip(folder, "重废1_补图.zip", "20260901_newly-present.jpg", "20260901_missing.jpg")
@@ -928,14 +931,14 @@ def test_rechecks_platform_if_new_images_arrive_during_direct_upload(tmp_path):
     assert client.staged_images == {"20260901_missing.jpg"}
     assert client.calls.count("put") == 2
     assert len(client.submitted_jobs) == 1
-    assert "list:42:20260901" in client.calls
+    assert "list:28422:20260901" in client.calls
 
 
 def test_retry_reports_skip_when_all_images_arrive_during_direct_upload(tmp_path):
     class ConcurrentPlatformChangeClient(_FakeClient):
         def put_zip_to_minio(self, signature, zip_path):
             super().put_zip_to_minio(signature, zip_path)
-            self.imported_images.setdefault(42, set()).update(self.staged_images)
+            self.imported_images.setdefault(28422, set()).update(self.staged_images)
 
     folder = tmp_path / "2026-09-01" / "datasets"
     _mkzip(folder, "重废1_补图.zip", "20260901_newly-present.jpg")
@@ -974,7 +977,7 @@ def test_partial_import_next_run_only_sends_missing_images(tmp_path):
     assert report["uploaded"] == 1
     assert report["failed"] == 0
     assert client.staged_images == {"two.jpg"}
-    assert client.imported_images[42] == {"one.jpg", "two.jpg"}
+    assert client.imported_images[28422] == {"one.jpg", "two.jpg"}
     assert not (folder / "upload_pending.txt").exists()
 
 
@@ -987,9 +990,9 @@ def test_failed_task_without_counts_keeps_pending(tmp_path):
 
     folder = tmp_path / "2026-09-01" / "datasets"
     path = _mkzip(folder, "重废1_补图.zip", "one.jpg", "two.jpg")
-    _record_pending(path, "永锋-重废1", 555, 42)
+    _record_pending(path, "永锋-重废1", 555, 28422)
     client = UnknownCountClient()
-    client.imported_images[42] = {"one.jpg"}
+    client.imported_images[28422] = {"one.jpg"}
 
     report = upload_zips_for_dates(str(tmp_path), client=client)
 
@@ -1049,7 +1052,7 @@ def test_success_counts_without_visible_images_keep_pending(tmp_path):
     assert report["uploaded"] == 0
     assert (folder / "upload_pending.txt").is_file()
 
-    client.imported_images[42] = {"one.jpg"}
+    client.imported_images[28422] = {"one.jpg"}
     report = upload_zips_for_dates(str(tmp_path), client=client)
 
     assert report["skipped"] == 1
@@ -1068,11 +1071,11 @@ def test_unconfirmed_creation_looks_up_original_key_on_next_run(tmp_path):
             raise ImportCreationUnconfirmed("HTTP 502，任务创建结果待确认")
 
         def find_import_job_by_key(self, dataset_id, key):
-            assert (dataset_id, key) == (42, "tmp/uploads/datasets/abc123")
+            assert (dataset_id, key) == (28422, "tmp/uploads/datasets/abc123")
             return 1001 if self.recovered else None
 
     folder = tmp_path / "2026-09-01" / "datasets"
-    _mkzip(folder, "废钢分类数据集.zip")
+    _mkzip(folder, "重废1_实例分割数据集.zip")
     client = MissingAckClient(statuses=[3])
     assert upload_zips_for_dates(str(tmp_path), client=client)["failed"] == 1
     assert upload_zips_for_dates(str(tmp_path), client=client)["failed"] == 1
@@ -1085,8 +1088,8 @@ def test_unconfirmed_creation_looks_up_original_key_on_next_run(tmp_path):
 @pytest.mark.parametrize("status", [2, None, 99, 1, TimeoutError(), 4, 5])
 def test_pending_recheck_requires_confirmed_failure(tmp_path, status):
     directory = tmp_path / "2026-09-01" / "datasets"
-    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
-    upload._record_pending(z, "永锋-废钢分类", 77, 42)
+    z = _mkzip(directory, "重废1_实例分割数据集.zip")
+    upload._record_pending(z, "永锋-重废1", 77, 28422)
     client = _FakeClient(statuses=[3])
     real_status = client.get_job_status
 
@@ -1106,7 +1109,7 @@ def test_pending_recheck_requires_confirmed_failure(tmp_path, status):
 @pytest.mark.parametrize("failure", ["timeout", "502", "missing_id", "missing_code", "redirect"])
 def test_creation_uncertain_no_replay_even_after_restart(tmp_path, failure):
     directory = tmp_path / "2026-09-01" / "datasets"
-    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    z = _mkzip(directory, "重废1_实例分割数据集.zip")
     client = _FakeClient()
     client.create_import_job = AthenaClient.create_import_job.__get__(client)
     client.find_import_job_by_key = Mock(return_value=None)
@@ -1131,13 +1134,13 @@ def test_creation_uncertain_no_replay_even_after_restart(tmp_path, failure):
     other.find_import_job_by_key = Mock(return_value=None)
     again = upload_zips_for_dates(str(tmp_path), client=other)
     assert again["failed"] == 1 and not other.calls
-    other.find_import_job_by_key.assert_called_once_with(42, "tmp/uploads/datasets/abc123")
+    other.find_import_job_by_key.assert_called_once_with(28422, "tmp/uploads/datasets/abc123")
 
 
 @pytest.mark.parametrize("status", [401, 403])
 def test_rejected_import_can_resume_after_login(tmp_path, status):
     folder = tmp_path / "2026-09-01" / "datasets"
-    _mkzip(folder, CLASSIFICATION_ZIP_NAME)
+    _mkzip(folder, "重废1_实例分割数据集.zip")
     client = _FakeClient()
     client.create_import_job = AthenaClient.create_import_job.__get__(client)
     client._token = "mock"
@@ -1152,7 +1155,7 @@ def test_rejected_import_can_resume_after_login(tmp_path, status):
 
 def test_auth_error_during_uncertain_job_lookup_keeps_object_key(tmp_path):
     folder = tmp_path / "2026-09-01" / "datasets"
-    z = _mkzip(folder, CLASSIFICATION_ZIP_NAME)
+    z = _mkzip(folder, "重废1_实例分割数据集.zip")
     client = _FakeClient()
     client.create_import_job = AthenaClient.create_import_job.__get__(client)
     client._token = "mock"
@@ -1167,9 +1170,9 @@ def test_auth_error_during_uncertain_job_lookup_keeps_object_key(tmp_path):
 
 def test_legacy_pending_formats_do_not_replay(tmp_path):
     directory = tmp_path / "2026-09-01" / "datasets"
-    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    z = _mkzip(directory, "重废1_实例分割数据集.zip")
     pending = directory / upload.PENDING_FILE_NAME
-    row = f"{z.name}\t永锋-废钢分类\t{{}}\t42\t2026-09-01"
+    row = f"{z.name}\t永锋-重废1\t{{}}\t28422\t2026-09-01"
     pending.write_text(row.format("UNKNOWN"), encoding="utf-8")
     client = _FakeClient()
     assert "UNKNOWN" in upload_zips_for_dates(str(tmp_path), client=client)["summary_text"]
@@ -1178,7 +1181,7 @@ def test_legacy_pending_formats_do_not_replay(tmp_path):
     row += '\tkey\t1\t["test.jpg"]\n'
     pending.write_text(row.format(0) + row.format(555), encoding="utf-8")
     assert upload._load_pending(directory)[z.name]["job_id"] == 555
-    client.imported_images[42] = {"test.jpg"}
+    client.imported_images[28422] = {"test.jpg"}
     client.get_job_status = Mock(return_value={"status": 3, "info": {"total": 1, "success": 1}})
     assert upload_zips_for_dates(str(tmp_path), client=client)["skipped"] == 1
     assert not pending.exists() and "put" not in client.calls
@@ -1186,7 +1189,7 @@ def test_legacy_pending_formats_do_not_replay(tmp_path):
 
 def test_write_job_id_failure_keeps_original_key(tmp_path, monkeypatch):
     directory = tmp_path / "2026-09-01" / "datasets"
-    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    z = _mkzip(directory, "重废1_实例分割数据集.zip")
     original = os.replace
 
     def fail_job_id(src, dst):
@@ -1208,7 +1211,7 @@ def test_write_job_id_failure_keeps_original_key(tmp_path, monkeypatch):
 @pytest.mark.parametrize("failure", ["denied", "malformed", "decode"])
 def test_unreadable_records_block_upload(tmp_path, name, failure, monkeypatch):
     directory = tmp_path / "2026-09-01" / "datasets"
-    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    _mkzip(directory, "重废1_实例分割数据集.zip")
     record = directory / name
     record.write_bytes(b"broken" if failure != "decode" else b"\\xff")
     if failure == "denied":
@@ -1228,7 +1231,7 @@ def test_unreadable_records_block_upload(tmp_path, name, failure, monkeypatch):
 
 def test_retry_rechecks_records_before_resubmission(tmp_path):
     directory = tmp_path / "2026-09-01" / "datasets"
-    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    _mkzip(directory, "重废1_实例分割数据集.zip")
     plan = plan_day_zips(directory)[0]
     (directory / upload.PENDING_FILE_NAME).write_text("broken", encoding="utf-8")
     client = _FakeClient()

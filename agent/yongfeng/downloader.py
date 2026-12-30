@@ -503,6 +503,7 @@ def iter_download_images(
     dates: Optional[Sequence[str]] = None,
     progress_callback: Optional[ProgressCallback] = None,
     include_missing_manual: bool = True,
+    auto_upload: bool = False,
 ) -> Iterator[dict]:
     """边下边产出进度事件；最后一条 type=done，含汇总结果。"""
     day_list = parse_requested_dates(
@@ -513,7 +514,7 @@ def iter_download_images(
     output_root = resolve_output_dir(output_dir)
     writer = _ProgressWriter(output_root, progress_callback)
     try:
-        yield from _iter_download_days(day_list, writer, include_missing_manual)
+        yield from _iter_download_days(day_list, writer, include_missing_manual, auto_upload)
     except (Exception, KeyboardInterrupt, GeneratorExit) as exc:
         if writer.state["status"] == "running":
             reason = str(exc) or "任务被中断"
@@ -522,7 +523,7 @@ def iter_download_images(
 
 
 def _iter_download_days(
-    day_list: Sequence[str], writer: _ProgressWriter, include_missing_manual: bool
+    day_list: Sequence[str], writer: _ProgressWriter, include_missing_manual: bool, auto_upload: bool = False,
 ) -> Iterator[dict]:
     output_root = writer.output_root
     label = "、".join(day_list)
@@ -695,7 +696,9 @@ def _iter_download_days(
         "dates": day_list,
         "scp_report": format_sync_report([d.__dict__ for d in day_results]),
     }
-    writer.finish(summary["failed"] == 0)
+    if auto_upload:
+        yield from _upload_current_packages(summary, output_root)
+    writer.finish(not (summary["failed"] or summary.get("upload_failed")))
     yield {
         "type": "done",
         "message": (
@@ -707,6 +710,34 @@ def _iter_download_days(
     }
 
 
+def _upload_current_packages(summary: dict, root: Path) -> Iterator[dict]:
+    from .scrap_uploader import iter_upload_zips_for_dates
+
+    paths = {Path(path) for path in summary["zip_files"]}
+    days = [day["date"] for day in summary["days"] if day["zip_files"]]
+    summary["upload_failed"] = 0
+    if not paths or not days:
+        summary["upload_summary"] = "本次无可上传的原图，未提交金睛任务。"
+        return
+    yield {"type": "upload_start", "message": "正在上传本次生成的杂质、实例和边缘包，分类包仅保留本地。"}
+    try:
+        for event in iter_upload_zips_for_dates(str(root), dates=days, allowed_paths=paths):
+            if event["type"] == "day":
+                report = event["day_report"]
+                yield {"type": "upload_day", "message": f"{report['day']} 金睛首轮上传处理结束"}
+            elif event["type"] == "done":
+                result = event["result"]
+                summary["upload_failed"] = result["failed"]
+                summary["upload_summary"] = "金睛上传结果\n" + result["summary_text"]
+                return
+        raise RuntimeError("未收到金睛导入结果")
+    except (TaskCancelled, CredentialAuthError):
+        raise
+    except Exception as exc:
+        summary["upload_failed"] = 1
+        summary["upload_summary"] = f"金睛上传未完成（{type(exc).__name__}），本地包已保留，可按日期补传。"
+
+
 def download_images_by_date_range(
     start_date: str = "",
     end_date: str = "",
@@ -715,6 +746,7 @@ def download_images_by_date_range(
     dates: Optional[Sequence[str]] = None,
     progress_callback: Optional[ProgressCallback] = None,
     include_missing_manual: bool = True,
+    auto_upload: bool = False,
 ) -> dict:
     """兼容旧入口：跑完整条迭代，返回最终汇总。"""
     if output_dir is None:
@@ -727,6 +759,7 @@ def download_images_by_date_range(
         dates=dates,
         progress_callback=progress_callback,
         include_missing_manual=include_missing_manual,
+        auto_upload=auto_upload,
     ):
         if event.get("type") == "done":
             final = event.get("result") or {}

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 import ctypes
@@ -32,7 +33,6 @@ SAIDI_BINXIN = "saidi_binxin"
 YONGYOU_BINXIN = "yongyou_binxin"
 SHENGLONG_SCRAP = "shenglong_scrap"
 YONGFENG_SCRAP = "yongfeng_scrap"
-YONGFENG_PACKING = "yongfeng_packing"
 YONGFENG_SINTER_ANALYSIS = "yongfeng_sinter_analysis"
 YONGFENG_SINTER_VISUAL = "yongfeng_sinter_visual"
 YONGFENG_UPLOAD = "yongfeng_upload"
@@ -42,7 +42,6 @@ SYSTEM_ORDER: Tuple[str, ...] = (
     YONGYOU_BINXIN,
     SHENGLONG_SCRAP,
     YONGFENG_SCRAP,
-    YONGFENG_PACKING,
     YONGFENG_SINTER_ANALYSIS,
     YONGFENG_SINTER_VISUAL,
     YONGFENG_UPLOAD,
@@ -111,13 +110,6 @@ def _yongfeng_scrap_env() -> Tuple[str, str]:
     return (
         (settings.yongfeng_scrap.employee_id or "").strip(),
         (settings.yongfeng_scrap.password or "").strip(),
-    )
-
-
-def _packing_env() -> Tuple[str, str]:
-    return (
-        (settings.vision.username or "").strip(),
-        (settings.vision.password or "").strip(),
     )
 
 
@@ -192,14 +184,6 @@ CREDENTIAL_SPECS: Dict[str, CredentialSpec] = {
         user_label="永锋废钢工号",
         pass_label="永锋废钢密码",
         env_getter=_yongfeng_scrap_env,
-    ),
-    YONGFENG_PACKING: CredentialSpec(
-        system_id=YONGFENG_PACKING,
-        title="永锋打包带系统",
-        url=settings.vision.base_url.rstrip("/"),
-        user_label="打包带账号",
-        pass_label="打包带密码",
-        env_getter=_packing_env,
     ),
     YONGFENG_SINTER_ANALYSIS: CredentialSpec(
         system_id=YONGFENG_SINTER_ANALYSIS,
@@ -749,6 +733,36 @@ def verify_yongyou_binxin(
         )
 
 
+# 烧结矿分析系统网页登录会先把「原密码 + 固定后缀」做成 MD5 再提交。
+_SINTER_ANALYSIS_LOGIN_SALT = "{67NJfzkj98Ls}"
+
+
+def hash_yongfeng_sinter_analysis_password(password: str) -> str:
+    """按烧结矿分析系统网页同样方式处理登录密码。"""
+    text = "" if password is None else str(password)
+    return hashlib.md5((text + _SINTER_ANALYSIS_LOGIN_SALT).encode("utf-8")).hexdigest()
+
+
+def sinter_analysis_login_failure_message(status_code: int, body: Optional[dict]) -> Optional[str]:
+    """识别烧结矿分析登录失败。该接口在账号或密码错误时也会返回 HTTP 500。"""
+    payload = body if isinstance(body, dict) else {}
+    msg = str(payload.get("message") or payload.get("msg") or "").strip()
+    code = payload.get("code")
+    auth_like = (
+        status_code in (401, 403)
+        or payload.get("success") is False
+        or code in (40836, "40836")
+        or ("密码" in msg)
+        or ("账号" in msg)
+        or ("用户名" in msg)
+    )
+    if not auth_like:
+        return None
+    if status_code in (401, 403) and not msg:
+        return f"烧结矿分析登录被拒绝（HTTP {status_code}），请检查账号和密码。"
+    return f"烧结矿分析登录失败：{msg or '账号或密码错误'}"
+
+
 def _empty_result(system_id: str, message: str) -> VerifyResult:
     return VerifyResult(
         ok=False,
@@ -912,50 +926,6 @@ def verify_yongfeng_scrap(
         return _connect_result(YONGFENG_SCRAP, f"永锋废钢登录校验异常：{exc}")
 
 
-def verify_yongfeng_packing(
-    username: str,
-    password: str,
-    *,
-    base_url: Optional[str] = None,
-    timeout: float = 15.0,
-) -> VerifyResult:
-    """GET `/api/record/doLogin?account=&password=` 验证打包带账号。"""
-    username = (username or "").strip()
-    password = (password or "").strip()
-    if not username or not password:
-        return _empty_result(YONGFENG_PACKING, "打包带账号和密码不能为空。")
-    root = (base_url or CREDENTIAL_SPECS[YONGFENG_PACKING].url).rstrip("/")
-    url = f"{root}{settings.vision.login_endpoint}"
-    try:
-        with _http_client(timeout) as client:
-            try:
-                client.get(f"{root}/")
-            except Exception:
-                pass
-            resp = client.get(url, params={"account": username, "password": password})
-            if resp.status_code in (401, 403):
-                return _empty_result(
-                    YONGFENG_PACKING,
-                    f"打包带登录被拒绝（HTTP {resp.status_code}），请检查账号和密码。",
-                )
-            resp.raise_for_status()
-            body = _json_body(resp)
-            if body.get("success") is False:
-                msg = str(body.get("message") or "账号或密码错误").strip()
-                return _empty_result(YONGFENG_PACKING, f"打包带登录失败：{msg}")
-            if body.get("success") is not True and not client.cookies:
-                msg = str(body.get("message") or "登录未成功").strip()
-                return _empty_result(YONGFENG_PACKING, f"打包带登录失败：{msg}")
-            return VerifyResult(ok=True, system_id=YONGFENG_PACKING, message="打包带登录验证成功")
-    except (httpx.ConnectError, httpx.TimeoutException) as exc:
-        return _connect_result(
-            YONGFENG_PACKING,
-            f"无法连接打包带系统（{root}），请确认永锋 VPN 已连通：{exc}",
-        )
-    except Exception as exc:
-        return _connect_result(YONGFENG_PACKING, f"打包带登录校验异常：{exc}")
-
-
 def verify_yongfeng_sinter_analysis(
     username: str,
     password: str,
@@ -984,29 +954,17 @@ def verify_yongfeng_sinter_analysis(
                     "captchaId": "",
                     "account": username,
                     "domainNumber": "",
-                    "password": password,
+                    "password": hash_yongfeng_sinter_analysis_password(password),
                 },
             )
-            if resp.status_code in (401, 403):
-                return _empty_result(
-                    YONGFENG_SINTER_ANALYSIS,
-                    f"烧结矿分析登录被拒绝（HTTP {resp.status_code}），请检查账号和密码。",
-                )
-            resp.raise_for_status()
             body = _json_body(resp)
-            msg = str(body.get("message") or body.get("msg") or "").strip()
-            code = body.get("code")
-            if body.get("success") is False or (
-                code not in (None, 0, 200, "0", "200") and ("密码" in msg or "账号" in msg)
-            ):
-                return _empty_result(
+            fail_msg = sinter_analysis_login_failure_message(resp.status_code, body)
+            if fail_msg:
+                return _empty_result(YONGFENG_SINTER_ANALYSIS, fail_msg)
+            if resp.status_code >= 400:
+                return _connect_result(
                     YONGFENG_SINTER_ANALYSIS,
-                    f"烧结矿分析登录失败：{msg or '账号或密码错误'}",
-                )
-            if "密码" in msg or "账号或" in msg:
-                return _empty_result(
-                    YONGFENG_SINTER_ANALYSIS,
-                    f"烧结矿分析登录失败：{msg}",
+                    f"烧结矿分析登录接口异常（HTTP {resp.status_code}），请稍后重试。",
                 )
             return VerifyResult(
                 ok=True,
@@ -1138,7 +1096,6 @@ VERIFIERS: Dict[str, Callable[[str, str], VerifyResult]] = {
     YONGYOU_BINXIN: verify_yongyou_binxin,
     SHENGLONG_SCRAP: verify_shenglong_scrap,
     YONGFENG_SCRAP: verify_yongfeng_scrap,
-    YONGFENG_PACKING: verify_yongfeng_packing,
     YONGFENG_SINTER_ANALYSIS: verify_yongfeng_sinter_analysis,
     YONGFENG_SINTER_VISUAL: verify_yongfeng_sinter_visual,
     YONGFENG_UPLOAD: verify_yongfeng_upload,

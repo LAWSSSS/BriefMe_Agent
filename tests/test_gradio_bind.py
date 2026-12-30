@@ -45,7 +45,7 @@ def test_gradio_launch_stays_on_loopback_without_share() -> None:
     assert keywords["share"].id == "GRADIO_SHARE"
 
 
-def test_yongfeng_upload_shortcut_uses_selection_if_preview_is_stale(monkeypatch):
+def test_yongfeng_download_preserves_edited_preview(monkeypatch):
     monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
     import app
 
@@ -55,7 +55,7 @@ def test_yongfeng_upload_shortcut_uses_selection_if_preview_is_stale(monkeypatch
     fill_command = ui.fns[dep["id"]].fn
     project, business = "永锋钢铁", "检判原图下载与上传"
     shortcuts = app._quick_prompts()[project][business]
-    stale_preview = shortcuts["下载原图（昨日 / 指定日期）"]
-    choice = "上传数据集到金睛平台"
-    draft, preview = fill_command(stale_preview, project, business, choice)
-    assert draft == preview == shortcuts[choice]
+    choice, = shortcuts
+    assert choice == "下载检判原图并上传金睛"
+    edited = "下载 2026-12-01、2026-12-03 的【永锋】检判原图并上传金睛"
+    assert fill_command(edited, project, business, choice)[0] == edited

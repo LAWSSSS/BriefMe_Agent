@@ -17,13 +17,15 @@ from agent.credentials import (
     SHENGLONG_SCRAP,
     SYSTEM_ORDER,
     VerifyResult,
-    YONGFENG_PACKING,
     YONGFENG_SCRAP,
     YONGFENG_SINTER_ANALYSIS,
     YONGFENG_SINTER_VISUAL,
     YONGFENG_UPLOAD,
     YONGYOU_BINXIN,
+    hash_yongfeng_sinter_analysis_password,
+    verify_yongfeng_sinter_analysis,
 )
+from agent.yongfeng.client import HttpConfig, _login_analysis
 from agent.scrap.client import ScrapAuthError, ScrapClient
 from config.settings import settings
 
@@ -165,7 +167,6 @@ def _make_fake_llm_text_response(text: str):
     ("download_yongfeng_images", "永锋检判原图只下载到本地，不要同步远程"),
     ("bxsteel_download_images", "有没有下载镔鑫球机图"),
     ("yongyou_download_images", "不要下载用友图片"),
-    ("download_abnormal_images", "导出镔鑫报表，不要下载错判图"),
 ])
 def test_forced_llm_tool_and_auth_resume_blocked_before_preflight(monkeypatch, tool, message):
     from unittest.mock import Mock
@@ -176,11 +177,10 @@ def test_forced_llm_tool_and_auth_resume_blocked_before_preflight(monkeypatch, t
     create = ag.client.chat.completions.create
     create.return_value = _make_fake_llm_tool_response(tool, {})
     unexpected = Mock(side_effect=AssertionError("被拦截的操作不应触发预检或业务调用"))
-    monkeypatch.setattr(ag.vpn, "check_connectivity", unexpected)
     monkeypatch.setattr(credential_store, "missing_systems", unexpected)
     for method in ("_tool_download_shenglong_images", "_tool_download_yongfeng_images",
                    "_tool_upload_yongfeng_datasets", "_tool_bxsteel_download_images",
-                   "_tool_yongyou_download_images", "_tool_download_abnormal_images"):
+                   "_tool_yongyou_download_images"):
         monkeypatch.setattr(ag, method, unexpected)
     try:
         session = {"messages": []}
@@ -212,7 +212,7 @@ def test_ui_denied_upload_does_not_fall_through_to_agent(tmp_path, monkeypatch):
     for message in ("永锋 2026-09-01 的数据集上传成功了吗？",
                     "只上传永锋数据集 2026-09-01，不要上传 2026-09-02"):
         history = [{"role": "user", "content": message}]
-        frames = list(route("", history, {}, str(tmp_path), None, "永锋钢铁", "废钢检判", ""))
+        frames = list(route("", history, {}, str(tmp_path), "永锋钢铁", "废钢检判", ""))
         assert "未" in str(frames[-1][0][-1]["content"])
         assert not frames[-1][2].get("pending_auth")
     blocked.assert_not_called()
@@ -527,24 +527,25 @@ def test_modal_minimal_ui_and_unchecked_remember_does_not_persist(
     ag = SteelCoilAgent()
     seen = {}
 
-    def fake_daily(date_str: str):
+    def fake_weekly(start_date: str, end_date: str):
         rec = briefme_app.credential_store.get_effective(SAIDI_BINXIN)
         seen["user"] = rec.username if rec else ""
         seen["pass"] = rec.password if rec else ""
-        return {"summary_text": f"{date_str} 汇总正常"}
+        return {"summary_text": f"{start_date} 至 {end_date} 汇总正常"}
 
-    ag._tool_scrap_daily = fake_daily
+    ag._tool_scrap_inlet_outlet = fake_weekly
     session = {
         "vpn_state": "unknown",
         "messages": [],
         "pending_auth": {
             "systems": [SAIDI_BINXIN],
-            "tool_name": "scrap_get_daily_summary",
-            "tool_args": {"date": "2026-12-01"},
-            "user_message": "查 2026-12-01 镔鑫废钢",
+            "tool_name": "scrap_inlet_outlet",
+            "tool_args": {"start_date": "2026-12-01", "end_date": "2026-12-07"},
+            "user_message": "生成镔鑫废钢检判统计表+周报",
         },
     }
     ephemeral = {
+        YONGYOU_BINXIN: ("mock", "mock"),
         SAIDI_BINXIN: (
             state["verified"][SAIDI_BINXIN]["username"],
             state["verified"][SAIDI_BINXIN]["password"],
@@ -741,27 +742,6 @@ def test_all_tools_schemas_valid_and_dispatched():
         assert name in TOOL_ACTIVITY_LABELS, f"{name} missing from TOOL_ACTIVITY_LABELS"
 
 
-def test_download_abnormal_images_dispatched_and_sets_output_dir(tmp_path: Path, monkeypatch):
-    from agent.core import SteelCoilAgent
-    from agent.credentials import YONGFENG_PACKING
-
-    cred_file = tmp_path / "creds.json"
-    monkeypatch.setenv("BRIEFME_CREDENTIALS_PATH", str(cred_file))
-    CredentialStore(cred_file).save(YONGFENG_PACKING, "pack_user", "pack_pass")
-
-    ag = SteelCoilAgent()
-    out_dir = str(tmp_path / "2026-12-08")
-    called = []
-    ag.fetcher.download_abnormal_images = lambda d: (
-        called.append(d)
-        or {"date": d, "target_count": 2, "downloaded": 4, "path": out_dir}
-    )
-    res = ag._execute_tool_by_name("download_abnormal_images", {"date": "2026-12-08"})
-    assert called == ["2026-12-08"]
-    assert res["downloaded"] == 4
-    assert res["output_dir"] == out_dir
-
-
 def test_scrap_client_relogins_on_http_401_and_propagates_auth_error():
     from agent.scrap.client import ScrapAuthError, ScrapClient
     from agent.scrap.models import ScrapRecord
@@ -913,12 +893,11 @@ def test_inlet_outlet_and_yongyou_validate_date_order_and_multi_xlsx(tmp_path: P
 
 
 # =====================================================================
-# 7. 现场业务站全量接入（save 落盘 url / 管理页 8 站 / 缺凭证 pending_auth）
+# 7. 现场业务站全量接入（save 落盘 url / 管理页 7 站 / 缺凭证 pending_auth）
 # =====================================================================
 _NEW_SITES = (
     SHENGLONG_SCRAP,
     YONGFENG_SCRAP,
-    YONGFENG_PACKING,
     YONGFENG_SINTER_ANALYSIS,
     YONGFENG_SINTER_VISUAL,
     YONGFENG_UPLOAD,
@@ -927,7 +906,7 @@ _NEW_SITES = (
 
 def test_all_credential_sites_save_load_with_url(tmp_path: Path):
     store = CredentialStore(tmp_path / "credentials.json")
-    assert len(SYSTEM_ORDER) == 8
+    assert len(SYSTEM_ORDER) == 7
     assert set(SYSTEM_ORDER) == set(CREDENTIAL_SPECS)
     for sys_id in SYSTEM_ORDER:
         store.save(sys_id, f"user-{sys_id}", f"pass-{sys_id}")
@@ -945,7 +924,7 @@ def test_all_credential_sites_save_load_with_url(tmp_path: Path):
         assert systems[sys_id]["url"] == CREDENTIAL_SPECS[sys_id].url
 
 
-def test_manage_modal_lists_all_eight_sites(tmp_path: Path, monkeypatch):
+def test_manage_modal_lists_all_seven_sites(tmp_path: Path, monkeypatch):
     cred_file = tmp_path / "creds.json"
     monkeypatch.setenv("BRIEFME_CREDENTIALS_PATH", str(cred_file))
     import app as briefme_app
@@ -954,7 +933,7 @@ def test_manage_modal_lists_all_eight_sites(tmp_path: Path, monkeypatch):
     state = opened[0]
     assert state["systems"] == list(SYSTEM_ORDER)
     assert set(state["initial"]) == set(SYSTEM_ORDER)
-    assert len(SYSTEM_ORDER) == 8
+    assert len(SYSTEM_ORDER) == 7
     for sys_id in SYSTEM_ORDER:
         box_idx = 4 + SYSTEM_ORDER.index(sys_id) * 4
         assert opened[box_idx]["visible"] is True
@@ -980,22 +959,12 @@ def test_missing_shenglong_and_yongfeng_creds_set_pending_auth(
     ag = SteelCoilAgent()
     session = {"vpn_state": "unknown", "messages": []}
 
-    ag.client = SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=lambda **kw: _make_fake_llm_tool_response(
-                    "shenglong_get_daily_summary",
-                    {"date": "2026-12-01"},
-                )
-            )
-        )
-    )
-    reply, session = ag.chat("查 2026-12-01 盛隆废钢日报", session)
+    reply, session = ag.chat("导出 2026-12-01 的【盛隆】废钢检判报表", session)
     assert "登录窗口" in reply
     pending = session.get("pending_auth")
     assert pending is not None
     assert pending["systems"] == [SHENGLONG_SCRAP]
-    assert pending["tool_name"] == "shenglong_get_daily_summary"
+    assert pending["tool_name"] == "shenglong_export_report"
 
     ag.client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -1012,12 +981,11 @@ def test_missing_shenglong_and_yongfeng_creds_set_pending_auth(
         )
     )
     session2 = {"vpn_state": "unknown", "messages": []}
-    ag.vpn.check_connectivity = lambda: True
     reply2, session2 = ag.chat("下载 2026-12-01 的【永锋】检判原图", session2)
     assert "登录窗口" in reply2
     pending2 = session2.get("pending_auth")
     assert pending2 is not None
-    assert pending2["systems"] == [YONGFENG_SCRAP]
+    assert pending2["systems"] == [YONGFENG_SCRAP, YONGFENG_UPLOAD]
     assert pending2["tool_name"] == "download_yongfeng_images"
 
 
@@ -1040,7 +1008,6 @@ def test_accuracy_report_missing_visual_creds_sets_pending_auth(
     from agent.core import SteelCoilAgent
 
     ag = SteelCoilAgent()
-    ag.vpn.check_connectivity = lambda: True
     session = {"vpn_state": "unknown", "messages": []}
     ag.client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -1094,8 +1061,8 @@ def test_fake_verifier_saves_record_with_url(tmp_path: Path, monkeypatch):
     opened = briefme_app._modal_updates_for_pending_auth(
         {
             "systems": [SHENGLONG_SCRAP],
-            "tool_name": "shenglong_get_daily_summary",
-            "tool_args": {"date": "2026-12-01"},
+            "tool_name": "shenglong_export_report",
+            "tool_args": {"start_date": "2026-12-01", "end_date": "2026-12-01"},
             "reason": "首次登录",
             "errors": {},
             "prefill": {},
@@ -1208,3 +1175,170 @@ def test_builtin_default_credentials_distinguished_from_env(tmp_path: Path, monk
     )
     assert store.summary()[YONGFENG_SINTER_ANALYSIS]["status"] == "env"
     assert "来自 .env" in briefme_app._cred_section_head_html(YONGFENG_SINTER_ANALYSIS)
+
+
+def test_sinter_analysis_password_hash_matches_website_rule():
+    import hashlib
+
+    raw = "plain-pass"
+    expected = hashlib.md5((raw + "{67NJfzkj98Ls}").encode("utf-8")).hexdigest()
+    hashed = hash_yongfeng_sinter_analysis_password(raw)
+    assert hashed == expected
+    assert hashed != raw
+    assert len(hashed) == 32
+
+
+def test_sinter_analysis_verify_posts_hashed_password_and_reads_500_json(monkeypatch):
+    posted = {}
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def get(self, url, **_kw):
+            return _FakeResp(200, {})
+
+        def post(self, url, headers=None, data=None):
+            posted["url"] = url
+            posted["data"] = dict(data or {})
+            return _FakeResp(
+                500,
+                {"code": 40836, "message": "用户名或密码错误", "data": None},
+            )
+
+    from agent import credentials as creds_mod
+
+    monkeypatch.setattr(creds_mod, "_http_client", lambda _t: _FakeClient())
+    result = verify_yongfeng_sinter_analysis("demo", "plain-pass", base_url="http://mock")
+    assert result.ok is False
+    assert result.is_auth_error is True
+    assert "用户名或密码错误" in result.message
+    assert "500" not in result.message
+    assert posted["data"]["password"] == hash_yongfeng_sinter_analysis_password("plain-pass")
+    assert posted["data"]["password"] != "plain-pass"
+    assert posted["data"]["account"] == "demo"
+
+
+def test_sinter_analysis_verify_keeps_plain_500_as_server_error(monkeypatch):
+    class _FakeResp:
+        status_code = 500
+
+        def json(self):
+            raise ValueError("not json")
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def get(self, url, **_kw):
+            return _FakeResp()
+
+        def post(self, url, headers=None, data=None):
+            return _FakeResp()
+
+    from agent import credentials as creds_mod
+
+    monkeypatch.setattr(creds_mod, "_http_client", lambda _t: _FakeClient())
+    result = verify_yongfeng_sinter_analysis("demo", "plain-pass", base_url="http://mock")
+    assert result.ok is False
+    assert result.is_auth_error is False
+    assert "HTTP 500" in result.message
+
+
+def test_sinter_analysis_login_posts_hashed_password(monkeypatch):
+    posted = {}
+
+    class _FakeResp:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {"success": True, "data": {"authorization": "tok"}}
+
+        def raise_for_status(self):
+            return None
+
+    class _FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.cookies = SimpleNamespace(get_dict=lambda: {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def get(self, url, timeout=None, verify=None):
+            return _FakeResp()
+
+        def post(self, url, headers=None, data=None, timeout=None, verify=None):
+            posted["data"] = dict(data or {})
+            return _FakeResp()
+
+    monkeypatch.setattr("agent.yongfeng.client.requests.Session", _FakeSession)
+    auth = _login_analysis(
+        HttpConfig(
+            analysis_base_url="http://mock/",
+            analysis_account="demo",
+            analysis_password="plain-pass",
+        )
+    )
+    assert posted["data"]["password"] == hash_yongfeng_sinter_analysis_password("plain-pass")
+    assert posted["data"]["password"] != "plain-pass"
+    assert auth["token"] == "tok"
+
+
+def test_sinter_analysis_login_treats_500_password_error_as_auth(monkeypatch):
+    class _FakeResp:
+        status_code = 500
+        headers = {}
+
+        def json(self):
+            return {"code": 40836, "message": "用户名或密码错误", "data": None}
+
+        def raise_for_status(self):
+            raise AssertionError("auth failure should be raised before HTTP status handling")
+
+    class _FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.cookies = SimpleNamespace(get_dict=lambda: {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def get(self, url, timeout=None, verify=None):
+            return _FakeResp()
+
+        def post(self, url, headers=None, data=None, timeout=None, verify=None):
+            return _FakeResp()
+
+    monkeypatch.setattr("agent.yongfeng.client.requests.Session", _FakeSession)
+    with pytest.raises(CredentialAuthError) as exc:
+        _login_analysis(
+            HttpConfig(
+                analysis_base_url="http://mock/",
+                analysis_account="demo",
+                analysis_password="plain-pass",
+            )
+        )
+    assert exc.value.system_id == YONGFENG_SINTER_ANALYSIS
+    assert "用户名或密码错误" in str(exc.value)

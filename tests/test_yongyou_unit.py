@@ -102,11 +102,13 @@ def test_create_settings():
     assert s.cache_dir.exists()
 
     # 自定义下载目录
-    custom = create_settings(
-        username="u", password="p",
-        download_dir="/tmp/test_yy_dl",
-    )
-    assert custom.download_dir == Path("/tmp/test_yy_dl").resolve()
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as directory:
+        custom = create_settings(
+            username="u", password="p",
+            download_dir=directory,
+        )
+        assert custom.download_dir == Path(directory).resolve()
     print("create_settings OK")
 
 
