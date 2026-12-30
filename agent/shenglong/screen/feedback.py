@@ -23,6 +23,7 @@ CATEGORIES = {
     ("review", "keep"): "待复核定稿/人工入包",
     ("review", "drop"): "待复核定稿/人工不入包",
 }
+AGREEMENTS = {("keep", "keep"): "人工确认/入包", ("drop", "drop"): "人工确认/不入包"}
 LABELS = {"keep": "入包", "drop": "不入包", "review": "待复核"}
 
 
@@ -67,16 +68,17 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
 
 
-def _samples(rows):
+def _samples(rows, agreements=False):
+    categories = (CATEGORIES | AGREEMENTS) if agreements else CATEGORIES
     for r in rows:
         kind = r["decision"], r["manual"]
-        if kind not in CATEGORIES or r.get("needs_label"):
+        if kind not in categories or r.get("needs_label"):
             continue
         group = hashlib.sha256(encoded([r["day"], r["truck"]])).hexdigest()
         filename = r["id"] + "_" + r["sha256"][:12] + Path(r["path"]).suffix.lower()
         yield dict(uid=r["id"], sha=r["sha256"], source=r["path"], original=r["decision"],
                    reason=r["reason"], label=r["manual"], day=r["day"], station=r["station"],
-                   truck=r["truck"], group=group, file=CATEGORIES[kind] + "/" + filename,
+                   truck=r["truck"], group=group, file=categories[kind] + "/" + filename,
                    eligible=r["station"] in STATIONS and bool(r["scores"]))
 
 
@@ -95,15 +97,18 @@ def _csv(samples):
 
 def records(manifest):
     model = VERSION + ("+" + manifest["head"] if manifest.get("head") else "")
-    for r in _samples(manifest["rows"]):
+    for r in _samples(manifest["rows"], manifest.get("feedback", {}).get("agreed", 0)):
         yield dict(r, batch=manifest["batch"], revision=manifest["revision"],
                    reviewed_at=manifest["reviewed_at"], model=model)
 
 
 def counts(rows):
     kinds = [(r["decision"], r["manual"]) for r in rows if not r.get("needs_label")]
+    from . import center
+    agreed = sum(kinds.count(k) for k in AGREEMENTS) if center.enrolled() else 0
     return dict(removed=kinds.count(("keep", "drop")), rescued=kinds.count(("drop", "keep")),
-                resolved=kinds.count(("review", "keep")) + kinds.count(("review", "drop")))
+                resolved=kinds.count(("review", "keep")) + kinds.count(("review", "drop")),
+                **({"agreed": agreed} if agreed else {}))
 
 
 def archive(stage, manifest, read, check=lambda: None):
@@ -172,8 +177,10 @@ def _rebuild(db):
         if len({(r["label"], r["station"]) for r in votes}) != 1:
             conflicts.extend(dict(r, eligible=False) for r in votes)
             continue
-        if votes[-1]["eligible"]:
-            clean.append(votes[-1])
+        # 同图由多台机器确认时，保留已有的车次归属，避免重复提交改变划分。
+        vote = next((r for r in votes if r["eligible"]), None)
+        if vote:
+            clean.append(vote)
     # 整车固定分组，车辆首次出现的顺序与图片的人工标签无关。后续改选也不更换集合。
     folds = dict(db.execute("SELECT truck, part FROM folds"))
     for r in sorted(clean, key=lambda r: (r["day"], r["truck"])):
@@ -210,6 +217,10 @@ def collect(folder, manifest):
         if old and old[0] == manifest["revision"]:
             return
         if samples or old:
-            db.execute("INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
+            db.execute("INSERT INTO reviews VALUES(?,?,?) "
+                       "ON CONFLICT(batch) DO UPDATE SET revision=excluded.revision,samples=excluded.samples",
                        (source, manifest["revision"], encoded(samples)))
             _rebuild(db)
+            from . import center
+            put(db, "reviewed/" + source, manifest["reviewed_at"])
+            center.changed(db, source)

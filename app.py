@@ -9805,6 +9805,10 @@ GRADIO_SHARE = False
 
 
 if __name__ == "__main__":
+    from agent.shenglong.screen import center as screening_center
+    private_paths = [str(Path.home() / ".briefme")]
+    if os.environ.get(screening_center.PROFILE_ENV, "").strip():
+        private_paths.append(str(screening_center.profile_path()))
     screening_learning.resume()
     demo = build_ui()
     # 未固定 BRIEFME_PORT 时，由 Gradio 从 7860 起查找可用端口。
@@ -9816,5 +9820,6 @@ if __name__ == "__main__":
         css=CUSTOM_CSS,
         js=CHAT_KEYBOARD_JS,
         allowed_paths=demo.allowed_paths,
+        blocked_paths=private_paths,
         _app=demo.app,
     )

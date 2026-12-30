@@ -239,3 +239,22 @@ def test_both_directions_are_counted_without_unreviewed_frames(page, tmp_path):
     assert "移除 1 张，补回 1 张" in page.inner_text("#publishBody")
     page.wait_for_function('document.querySelector("#learningBadge").textContent.includes("2 张")')
     assert learning.status()["progress"]["total"] == 2
+
+
+def test_center_explicit_agreement_and_offline_queue(page, tmp_path, monkeypatch):
+    from agent.shenglong.screen import center
+
+    monkeypatch.setenv(center.PROFILE_ENV, str(tmp_path / "fixture.bmprofile"))
+    monkeypatch.setattr(center, "kick", lambda: None)
+    job, _ = setup_batch(tmp_path)
+    open_live(page, job)
+    page.click('[data-mode=all]')
+    page.locator(".actions .keep").first.click()
+    assert page.inner_text('[data-mode=changed] strong') == "1"
+    page.click("#export")
+    page.get_by_text("另有 1 张与初筛一致", exact=False).wait_for()
+    page.click("#confirmPublish")
+    page.get_by_text("确认原判 1 张", exact=False).wait_for()
+    page.locator("#exportLearning").filter(has_text="本机待补传 1 批").wait_for()
+    assert learning.status()["pending"] == 1
+    assert job.download(job._current(), "feedback")[0].is_file()

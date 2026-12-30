@@ -15,6 +15,8 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--input", type=Path, help="盛隆下载目录，或其中一个日期目录")
     action.add_argument("--learning-status", action="store_true", help="只读查看当前模型、最近训练和样本进度")
+    action.add_argument("--join", type=Path, help="导入本机专属审核中心接入文件，并尝试首次同步")
+    action.add_argument("--sync-now", action="store_true", help="立即检查模型和补传队列")
     parser.add_argument("--output", dest="output_dir", type=Path, help="另存位置，默认在下载根目录下新建「盛隆自动筛图」")
     parser.add_argument("--model", type=Path, help="指定匹配版本的本地 ONNX 模型")
     parser.add_argument("--date", dest="dates", action="append", help="YYYY-MM-DD，可重复指定，省略时处理全部日期")
@@ -23,6 +25,25 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="向标准输出打印结构化结果")
     args = vars(parser.parse_args(argv))
     json_output = args.pop("json")
+    profile, sync = args.pop("join"), args.pop("sync_now")
+    if profile or sync:
+        from . import center
+        try:
+            if profile:
+                center.join(profile)
+            if not center.enrolled():
+                print("请先用 --join 导入本机专属接入文件。")
+                return 2
+            ok = center.sync_once()
+            info = learning.status()
+            print(info["title"], info["detail"])
+            return 0 if ok else 1
+        except RuntimeError:
+            print("请确认本机训练已结束后再接入。")
+            return 1
+        except Exception:
+            print("接入未完成。请检查接入文件和目录权限，不要在聊天中粘贴文件内容。")
+            return 1
     if args.pop("learning_status"):
         status = learning.status()
         p = status["progress"]

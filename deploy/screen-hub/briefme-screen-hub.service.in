@@ -1,0 +1,23 @@
+[Unit]
+Description=BriefMe shared image review and training
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=@ROOT@/hub.env
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_VISIBLE_DEVICES= ORT_DISABLE_TELEMETRY=1
+WorkingDirectory=@ROOT@/current
+ExecStart=@ROOT@/venv/bin/python -B -u -m screen.hub
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+Nice=10
+LimitCORE=0
+CPUQuota=200%
+MemoryMax=4G
+TimeoutStopSec=45
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
