@@ -27,6 +27,12 @@ env/
 
 # 运行时数据与生成物
 .runtime/
+# 盛隆筛图私有模型和本地批次
+shenglong-screen-*.onnx
+盛隆自动筛图/
+盛隆筛图学习/
+审核回流/
+复核意见*.json
 _restore_points/
 downloads/
 tmp_preview/

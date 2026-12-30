@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import replace
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from agent.artifacts import (
     RunRecord,
     append_step,
     new_run,
+    register_artifact,
     register_artifacts_from_result,
     run_from_dict,
     sync_current_run,
@@ -40,6 +42,7 @@ from agent.credentials import (
     credential_store,
     get_spec,
 )
+from agent.image_download_route import mentions_shenglong_screen
 from agent.intent_policy import (
     action_guard,
     requested_binxin_scrap_upload,
@@ -60,6 +63,7 @@ from agent.bxsteel.packager import (
 )
 from agent.shenglong.downloader import download_images_by_date_range
 from agent.shenglong.packager import pack_multilabel_from_disk
+from agent.shenglong.screen_route import parse_screen_request, run_screen_request
 from agent.yongfeng.downloader import (
     download_images_by_date_range as download_yongfeng_images_by_date_range,
 )
@@ -316,6 +320,7 @@ def _build_system_prompt() -> str:
         "    若用户没给路径，仍先调用工具并把 output_dir 设为空字符串，系统会追问路径。"
         "    每个日期的车次文件夹下完后会 scp 到推理测试机；scp 失败只在总结里说明，不中断下载。\n"
         "  - pack_shenglong_multilabel （人工筛图后，确认打包废钢多标签分类数据集）\n"
+        "    盛隆自动筛图和应用复核意见由本地程序直接处理，不要替换成普通下载或人工确认打包。\n"
         "    （盛隆暂不支持 PPT 生成）\n\n"
         "【永锋烧结矿颗粒度准确率】工具（yongfeng_ 前缀报表）：\n"
         "  - yongfeng_export_accuracy_report （指定时间范围内的人工筛分 vs 视觉准确率报表）\n"
@@ -373,7 +378,7 @@ def _build_system_prompt() -> str:
         "   必须带上保存路径；路径可来自用户原文或页面「保存路径」输入框。\n"
         "   单日：start_date=end_date；连续区间：start_date 到 end_date；"
         "   多个不连续日期（顿号/逗号分隔）：填 dates 数组，不要把中间天补进去。\n"
-        "   下载完成后不要自动打「废钢多标签分类数据集」。等用户说【确认打包 / 打包多标签】且指明盛隆"
+        "   普通下载不生成多标签分类包。用户可另发自动筛图指令。用户明确表示已人工筛图、确认打包且指明盛隆时"
         "   再调用 pack_shenglong_multilabel。实例/边缘分割包由下载流程自动生成。\n"
         "9. 用户说【下载永锋检判原图】或【永锋】+【检判原图/智能判级照片/图像下载/MINIO图像下载/3000网站图像下载】（且不是烧结矿、不是盛隆）\n"
         "   → 走 download_yongfeng_images。只走永锋 srape-steel，不要走盛隆 3000、不要走烧结矿报表。\n"
@@ -570,6 +575,79 @@ class SteelCoilAgent:
         finally:
             _RUNTIME_CONTEXT.reset(token)
 
+    def _handle_shenglong_screen(
+        self, message, session, on_status=None, *, output_dir="", temporary_systems=(), saved_dates=None,
+    ):
+        # 本地筛图不要求业务账号、VPN 或模型 API，不写入后续的 LLM 上下文。
+        for key in ("pending_auth", "pending_shenglong_download", "pending_yongfeng_download", "pending_query"):
+            session.pop(key, None)
+        session["vpn_state"] = "unknown"
+        try:
+            request = parse_screen_request(message)
+            if request.download and saved_dates:
+                request = replace(request, dates=list(saved_dates))
+        except ValueError as exc:
+            return str(exc), session
+        dest = self._tool_output_dir(output_dir, "shenglong")
+        if not dest:
+            return "请先在左侧选择盛隆原图保存路径，再发送筛图指令。", session
+
+        def ask_login(errors=None):
+            return self._set_pending_auth(
+                session, systems=[SHENGLONG_SCRAP], temporary_systems=temporary_systems,
+                tool_name="download_shenglong_images",
+                tool_args={"dates": request.dates, "output_dir": dest},
+                user_message=message, reason="下载盛隆原图需要登录，请验证账号后继续下载和筛图。",
+                errors=errors,
+            ), session
+
+        check_cancelled()
+        if request.download and credential_store.missing_systems([SHENGLONG_SCRAP]):
+            return ask_login()
+
+        run = _session_run(session, message)
+
+        def emit(text):
+            _record_state_run_status(session, run, on_status, text)
+
+        try:
+            result = run_screen_request(dest, request, emit)
+        except TaskCancelled:
+            raise
+        except CredentialAuthError as exc:
+            credential_store.invalidate_password(exc.system_id)
+            return ask_login({exc.system_id: exc.detail})
+        except Exception as exc:
+            session["_run_failed"] = True
+            return f"盛隆筛图未完成，已停止生成新分类包。{exc}", session
+
+        tool = "screen_shenglong_images"
+        register_artifacts_from_result(run, tool, result)
+        if result.get("review_path"):
+            # 本地筛图单独登记，避免把原图目录下旧任务的下载日志算到本次。
+            folder = str(Path(result["output_dir"]).resolve())
+            run.output_dirs = [folder]
+            run.log_path = None
+            if request.download:
+                run.output_dirs.append(str(Path(dest).resolve()))
+        for key, kind in (("review_path", "html"), ("csv", "csv"), ("manifest", "json")):
+            if result.get(key):
+                meta = {"approval": result["approval"]} if key == "review_path" and result.get("approval") else {}
+                register_artifact(run, result[key], kind=kind, source_tool=tool, metadata=meta)
+        sync_current_run(session, run)
+        if result.get("error"):
+            session["_run_failed"] = True
+            return result["error"], session
+        summary = result["summary_text"].replace("\n复核页 `", "\n\n复核页 `")
+        if request.interactive:
+            emit("模型初筛完成，等待人工复核。")
+            return summary + (
+                "\n\n在弹出的复核页改选，点「导出分类包」核对每天的张数，再确认导出。"
+                "关闭后可在输出中心的「文档」或「日志」中重新打开。"
+            ), session
+        emit("筛图结果已生成。可在输出中心的「文档」中打开复核页。")
+        return summary + "\n\n在输出中心点「文档 → 打开复核页」，查看或调整本批选择。", session
+
     def _chat_in_context(
         self,
         user_message: str,
@@ -590,6 +668,8 @@ class SteelCoilAgent:
             return "该业务已停用。永锋目前支持烧结矿颗粒度、检判原图下载与上传、K305 视频采集。", session
         report_followup = session.pop("pending_shenglong_report_dates", False)
         sinter_followup = session.pop("pending_sinter_dates", False)
+        if mentions_shenglong_screen(user_message):
+            return self._handle_shenglong_screen(user_message, session, on_status)
         if "盛隆" in user_message and any(key in user_message for key in ("主表", "多周期", "废钢检判情况", "废钢日报")):
             return "该指令已停用。可发送「导出昨天的【盛隆】废钢检判报表」。", session
         report_args = _shenglong_report_dates(user_message, report_followup)
@@ -801,6 +881,11 @@ class SteelCoilAgent:
         if reason := action_guard(user_message, func_name):
             session.pop("pending_auth", None)
             return reason, session
+        if func_name == "download_shenglong_images" and mentions_shenglong_screen(user_message):
+            return self._handle_shenglong_screen(
+                user_message, session, on_status, output_dir=tool_args.get("output_dir"),
+                temporary_systems=temporary_systems, saved_dates=tool_args.get("dates"),
+            )
         req_systems = TOOL_REQUIRED_CREDENTIALS.get(func_name) or []
         still_missing = credential_store.missing_systems(req_systems)
         if still_missing:
@@ -2025,8 +2110,8 @@ class SteelCoilAgent:
             f"- 本地杂质和分割训练包：\n{zip_lines}\n"
             f"{result.get('upload_summary', '')}\n"
             f"{scp_text}\n"
-            "下一步：打开各车次文件夹，删掉模糊、错拍等不合格的照片，"
-            "然后发送「确认打包废钢多标签分类数据集」，用剩下的照片生成多标签训练包。"
+            f"需要多标签包时，发送「自动筛图并打包 {date_label} 的【盛隆】检判原图」。"
+            "也可以沿用人工筛图后的确认打包。"
         )
         return {
             "summary_text": text,

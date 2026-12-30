@@ -99,6 +99,7 @@ from agent.image_download_route import (
     is_dual_plant_image_or_pack_request,
     is_shenglong_image_download,
     is_shenglong_multilabel_pack,
+    mentions_shenglong_screen,
     is_yongfeng_dataset_upload,
     is_yongfeng_image_download,
     is_yongfeng_multilabel_pack,
@@ -120,6 +121,8 @@ from agent.shenglong.downloader import (
     parse_requested_dates as parse_shenglong_dates,
 )
 from agent.shenglong.packager import pack_multilabel_from_disk as pack_shenglong_multilabel
+from agent.shenglong.review_web import mount_review_routes, review_url
+from agent.shenglong.screen import learning as screening_learning
 from agent.yongfeng.downloader import (
     iter_download_images as iter_yongfeng_images,
     parse_requested_dates as parse_yongfeng_dates,
@@ -444,11 +447,14 @@ def _chat_head_html(
     running: bool = False,
     elapsed: float = 0.0,
     run_id: str = "",
+    review_run: Optional[Dict] = None,
 ) -> str:
     if not running:
+        url = review_url(review_run)
+        auto = f' data-auto-review="{url}"' if url else ""
         return (
             '<div class="chat-head-title-row" data-chat-running="false" '
-            f'data-chat-run-id="{html.escape(run_id, quote=True)}">'
+            f'data-chat-run-id="{html.escape(run_id, quote=True)}"{auto}>'
             '<div class="card-title">对话</div>'
             "</div>"
         )
@@ -866,10 +872,19 @@ def _status_label(status: str) -> str:
     }.get(status, status or "未知")
 
 
+def _output_status(run: Dict) -> str:
+    if review_url(run):
+        reviewed = [a for a in run["artifacts"] if a.get("source_tool") == "export_shenglong_review"]
+        if reviewed:
+            return "已导出分类包" if any(a.get("kind") == "zip" for a in reviewed) else "已保存审核结果"
+        return "待人工复核"
+    return _status_label(str(run.get("status") or ""))
+
+
 def _artifact_summary_html(run: Optional[Dict]) -> str:
     if not run:
         return '<div class="output-empty">本次任务暂未生成报表或 PPT</div>'
-    files = artifact_files_by_kind(run, {"xlsx", "pptx", "txt"}, include_missing=True)
+    files = artifact_files_by_kind(run, {"xlsx", "pptx", "txt", "html", "csv", "json"}, include_missing=True)
     if not files:
         return '<div class="output-empty">本次任务暂未生成报表或 PPT</div>'
     kinds = {}
@@ -881,7 +896,7 @@ def _artifact_summary_html(run: Optional[Dict]) -> str:
     kind_text = " · ".join(f"{name.upper()} {count}" for name, count in kinds.items())
     project = html.escape(str(run.get("project") or "未指定项目"))
     business = html.escape(str(run.get("business") or "未指定业务"))
-    status = html.escape(_status_label(str(run.get("status") or "")))
+    status = html.escape(_output_status(run))
     return (
         '<div class="output-summary">'
         '<div class="output-summary-main">'
@@ -897,6 +912,17 @@ def _image_summary_html(run: Optional[Dict]) -> str:
         return '<div class="output-empty">本次任务暂未生成错判图或图片包</div>'
     images = image_items(run, limit=20)
     packages = artifact_files_by_kind(run, {"zip"}, include_missing=True)
+    if review_url(run):
+        exported = sum(a.get("kind") == "zip" and a.get("source_tool") == "export_shenglong_review"
+                       for a in run["artifacts"])
+        empty = "已保存审核结果，无入包图" if _output_status(run) == "已保存审核结果" else "初筛已完成，人工确认后生成分类包"
+        parts = [f"{exported} 个分类包" if exported else empty]
+        if len(packages) > exported:
+            parts.append(f"{len(packages) - exported} 个分割包")
+        return (
+            '<div class="output-summary"><div class="output-summary-main"><strong>盛隆钢铁</strong>'
+            f"<span>{' · '.join(parts)}</span></div></div>"
+        )
     if not images and not packages:
         return '<div class="output-empty">本次任务暂未生成错判图或图片包</div>'
     detail = []
@@ -984,6 +1010,11 @@ def _history_runs(session: Optional[Dict]) -> List[Dict]:
             seen.add(run_id)
             # 若 GeneratorExit 已将终态写盘，而前端 session 快照仍停留在 running，则优先采用磁盘终态
             disk_item = disk_by_id.get(run_id)
+            # 复核页可以在对话完成后另存分类包，此时磁盘记录比 Gradio 的会话快照新。
+            if (disk_item and run.get("status") == "success" and review_url(disk_item)
+                    and any(a.get("source_tool") == "export_shenglong_review"
+                            for a in disk_item.get("artifacts", []))):
+                run = disk_item
             if (
                 disk_item is not None
                 and str(run.get("status") or "").lower() not in _TERMINAL_RUN_STATUSES
@@ -1244,6 +1275,13 @@ def _task_history_html(session: Optional[Dict]) -> str:
                 'title="该记录来自之前的会话，不在当前对话窗口中">历史会话</span>'
             )
 
+        url = review_url(run)
+        if url:
+            status_label = _output_status(run)
+            action_html = (
+                f'<a class="history-jump-btn" href="{url}" target="_blank" '
+                f'rel="noopener noreferrer" data-open-review>打开复核页</a>' + action_html
+            )
         file_chips = ""
         if artifact_rows:
             chips = []
@@ -1320,10 +1358,18 @@ def _download_history_html(session: Optional[Dict]) -> str:
     return _task_history_html(session)
 
 
+def _scan_task_outputs(run) -> None:
+    # 筛图已按批次精确登记产物。遍历原图根目录会混入旧包、其他任务和临时缩略图。
+    if not mentions_shenglong_screen(run.command):
+        for directory in run.output_dirs:
+            scan_new_artifacts(run, directory)
+
+
 def _download_progress_text(run: Optional[Dict]) -> str:
     if not isinstance(run, dict):
         return "等待运行状态更新"
-    for raw_dir in run.get("output_dirs") or []:
+    directories = [] if mentions_shenglong_screen(run.get("command", "")) else run.get("output_dirs")
+    for raw_dir in directories or []:
         progress_path = Path(raw_dir) / "download_progress.json"
         try:
             payload = json.loads(progress_path.read_text(encoding="utf-8"))
@@ -1368,7 +1414,7 @@ def _log_summary_html(run: Optional[Dict]) -> str:
         '<div class="current-task-item-head">'
         f"<strong>{html.escape(command)}</strong>"
         f'<span class="download-status {html.escape(_download_status_meta(str(run.get("status") or ""))[1])}">'
-        f"{html.escape(_status_label(str(run.get('status') or '')))}</span>"
+        f"{html.escape(_output_status(run))}</span>"
         "</div>"
         '<div class="current-task-item-progress">'
         f"<span>{html.escape(current_step)}</span>"
@@ -1415,13 +1461,30 @@ def _artifact_history_html(
             )
             continue
         selection_token = _register_file_selection_target(str(path.resolve()))
-        download_url = _gradio_download_url(path)
+        direct = review_url(run, path)
+        download_url = direct or _gradio_download_url(path)
+        is_review = path.name == "复核.html" and run and mentions_shenglong_screen(run.get("command", ""))
+        link_attrs = 'target="_blank" rel="noopener noreferrer"' if is_review else "download"
+        if direct:
+            link_attrs += " data-open-review"
+        link_label = "打开复核页" if is_review else "下载文件"
+        record = next((a for a in (run or {}).get("artifacts", []) if a.get("path") == raw_path), {})
+        if record.get("source_tool") == "export_shenglong_review":
+            info = record.get("metadata", {})
+            if info.get("date"):
+                download_url = f"{review_url(run)}/files/{info['review']}/{info['date']}"
+                link_label = f"下载 {info['date']} 分类包"
+            elif info.get("review") and info.get("file_key"):
+                download_url = f"{review_url(run)}/files/{info['review']}/{info['file_key']}"
+            label = "复核后 · " + path.name
+        else:
+            label = path.name
         rendered_files.append(
             '<div class="artifact-history-file download-file-item">'
             '<div class="download-file-main">'
             f'<span class="download-file-kind">{html.escape(suffix)}</span>'
             f'<strong title="{html.escape(path.name, quote=True)}">'
-            f"{html.escape(path.name)}</strong>"
+            f"{html.escape(label)}</strong>"
             f'<span class="download-status success">{html.escape(status_label)}</span>'
             "</div>"
             '<div class="download-file-meta">'
@@ -1432,8 +1495,8 @@ def _artifact_history_html(
             f"{html.escape(str(path.parent))}</div>"
             '<div class="artifact-history-actions">'
             '<a class="artifact-download-link" '
-            f'href="{html.escape(download_url, quote=True)}">'
-            "下载文件</a>"
+            f'href="{html.escape(download_url, quote=True)}" {link_attrs}>'
+            f"{html.escape(link_label)}</a>"
             '<button type="button" class="download-open-folder" '
             f'data-briefme-file-token="{html.escape(selection_token, quote=True)}">'
             "定位文件</button>"
@@ -1462,8 +1525,9 @@ def _output_view(
     session: Optional[Dict],
 ) -> Tuple[str, str, str, List[Tuple[str, str]], str, str, str]:
     run = _active_run(session)
+    screening = bool(run and mentions_shenglong_screen(run.get("command", "")))
     product_files = (
-        artifact_files_by_kind(run, {"xlsx", "pptx", "txt"}, include_missing=True)
+        artifact_files_by_kind(run, {"xlsx", "pptx", "txt", "html", "csv", "json"}, include_missing=True)
         if run
         else []
     )
@@ -1475,8 +1539,8 @@ def _output_view(
     product_html = _artifact_history_html(
         run,
         product_files,
-        title="最近生成的报表 / PPT",
-        empty_text="本次任务暂未生成报表或 PPT",
+        title="筛图复核与明细" if screening else "最近生成的报表 / PPT",
+        empty_text="本次任务暂未生成筛图结果" if screening else "本次任务暂未生成报表或 PPT",
         status_label="已生成",
     )
     package_html = _artifact_history_html(
@@ -1733,13 +1797,41 @@ def _quick_prompt_catalog(
                         "自动上传杂质、实例分割和边缘标注数据到金睛，不上传分类包和多标签包。",
                     ),
                 ),
-                "筛图后打包多标签（全部日期）": (
-                    "确认打包保存目录下全部已筛完的【盛隆】废钢多标签分类数据集",
-                    "人工删掉不合格照片后发送，用剩下的照片给每天生成一个多标签训练包（废钢多标签分类数据集.zip）。",
+                "下载并初筛，人工复核后导出": (
+                    f"下载 {yesterday} 的【盛隆】检判原图并初筛，打开人工复核页",
+                    "只复核本次下载和续传的原图。初筛后自动弹出页面，确认后才按天生成分类 ZIP。原图同步和分割包照常，不上传金睛。",
                 ),
-                "筛图后打包多标签（指定日期）": (
+                "本地初筛并复核（指定日期）": (
+                    f"初筛 {yesterday} 的【盛隆】检判原图并打开人工复核页",
+                    "读取本地原图，支持连续日期和多个日期。在弹出的复核页里确认并导出分类包。",
+                ),
+                "本地初筛并复核（全部日期）": (
+                    "初筛保存目录下全部日期的【盛隆】检判原图并打开人工复核页",
+                    "只读保存目录中的原图。模型先预选，人工确认后按天导出多标签分类包。",
+                ),
+                "下载并自动筛图打包（指定日期）": (
+                    f"下载 {yesterday} 的【盛隆】检判原图并自动筛图打包多标签",
+                    "从业务系统下载，沿用原图同步和分割包流程。仅对本次取得的原图做本地筛选，按天另存多标签包，不上传金睛。",
+                ),
+                "本地自动筛图打包（指定日期）": (
+                    f"自动筛图并打包 {yesterday} 的【盛隆】检判原图",
+                    "用左侧目录里的原图，支持连续日期或用顿号列出多天。只将通过的照片打包，其余可在复核页查看。",
+                ),
+                "本地自动筛图打包（全部日期）": (
+                    "自动筛图并打包保存目录下全部日期的【盛隆】检判原图",
+                    "遍历保存目录内的日期和车次。原图和旧包都会保留，每次生成独立的分类包和复核页。",
+                ),
+                "只筛图（指定日期）": (
+                    f"只筛图 {yesterday} 的【盛隆】检判原图",
+                    "离线查看筛选结果，生成复核页和明细，本次不打包。",
+                ),
+                "人工筛图后打包多标签（全部日期）": (
+                    "确认打包保存目录下全部已筛完的【盛隆】废钢多标签分类数据集",
+                    "手工整理后按每天目录内的全部原图打包。此操作不读取自动筛图结果。",
+                ),
+                "人工筛图后打包多标签（指定日期）": (
                     f"确认打包 {yesterday} 的【盛隆】废钢多标签分类数据集",
-                    "人工删掉不合格照片后发送，只给指定日期生成多标签训练包（废钢多标签分类数据集.zip）。想打包多天，日期之间用「、」隔开。",
+                    "手工整理后按指定日期目录内的全部原图打包。此操作不读取自动筛图结果。多天用「、」隔开。",
                 ),
             },
             "废钢检判": {
@@ -1772,8 +1864,11 @@ def _quick_prompts(
     }
 
 
-def _quick_prompt_hint_html(hint: str) -> str:
+def _quick_prompt_hint_html(hint: str, text: str = "") -> str:
     safe_hint = html.escape((hint or "").strip()).replace("\n", "<br>")
+    if mentions_shenglong_screen(text):
+        status = screening_learning.status()
+        safe_hint += "<br><strong>" + html.escape(status["title"]) + "</strong><br>" + html.escape(status["detail"])
     if not safe_hint:
         return ""
     return (
@@ -5644,6 +5739,29 @@ body.cred-modal-open {
 .cred-modal-backdrop .cred-section.pending {
     border-color: #e5ebf3 !important;
 }
+#briefme-review-refresh { display:none !important; }
+body:has(#briefme-review-popup[open]) { overflow:hidden; }
+#briefme-review-popup {
+    width:min(1580px,97vw);height:95vh;height:95dvh;max-width:none;max-height:none;
+    border:0;border-radius:16px;padding:0;background:#f5f8fb;color:#122e49;overflow:hidden;
+    box-shadow:0 20px 80px #071c325c;
+}
+#briefme-review-popup[open] { display:flex;flex-direction:column; }
+#briefme-review-popup::backdrop { background:#0b2238a8; }
+#briefme-review-popup .review-top {
+    display:flex;align-items:center;justify-content:flex-end;gap:16px;background:#122e49;
+    padding:9px 19px;color:white;font:14px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+}
+#briefme-review-popup .review-top b { margin-right:auto;color:inherit; }
+#briefme-review-popup .review-top a,#briefme-review-popup .review-top button {
+    font:inherit;color:inherit;background:none;padding:4px;cursor:pointer;border:none;text-decoration:none;
+}
+#briefme-review-popup .review-top a:hover,#briefme-review-popup .review-top button:hover { text-decoration:underline; }
+#briefme-review-popup iframe { border:0;width:100%;flex:1;min-height:0;display:block; }
+@media(max-width:700px) {
+    #briefme-review-popup { width:100vw;height:100dvh;border-radius:0; }
+    #briefme-review-popup .review-top { padding:8px;gap:7px;font-size:12px; }
+}
 """
 
 
@@ -5678,6 +5796,68 @@ CHAT_KEYBOARD_JS = r"""
     const installKey = "__briefMeComposerKeysInstalled";
     if (window[installKey]) return;
     window[installKey] = true;
+
+    // 下载可能持续数分钟。成功后在当前浏览器弹出独立页面，无需预开空白窗口。
+    const reviewPath = /^\/briefme\/shenglong-review\/[a-f0-9]{32}$/;
+    const opened = new Set();
+    const refreshReview = () => document.getElementById("briefme-review-refresh")?.click();
+    const showReview = (path) => {
+        if (!reviewPath.test(path) || document.getElementById("briefme-review-popup")) return;
+        const popup = document.createElement("dialog");
+        popup.id = "briefme-review-popup";
+        popup.setAttribute("aria-label", "盛隆原图人工复核");
+        popup.innerHTML = '<div class="review-top"><b>分类包复核</b>'
+            + '<a target="_blank" rel="noopener noreferrer">新标签页打开 ↗</a>'
+            + '<button type="button">返回 BriefMe　×</button></div>'
+            + '<iframe title="盛隆原图人工复核" referrerpolicy="no-referrer"></iframe>';
+        const frame = popup.querySelector("iframe");
+        const separate = popup.querySelector("a");
+        frame.src = path;
+        separate.href = path;
+        const allowClose = () => frame.contentWindow?.canCloseReview?.() !== false;
+        const close = () => { if (allowClose()) popup.close(); };
+        separate.onclick = (event) => {
+            if (!allowClose()) event.preventDefault();
+            else setTimeout(() => popup.close(), 0);
+        };
+        popup.querySelector("button").onclick = close;
+        popup.oncancel = event => { event.preventDefault(); close(); };
+        const receive = (event) => {
+            if (event.source !== frame.contentWindow || event.origin !== location.origin) return;
+            if (event.data === "briefme-review:exported") refreshReview();
+            if (event.data === "briefme-review:close") close();
+        };
+        window.addEventListener("message", receive);
+        popup.onclose = () => {
+            window.removeEventListener("message", receive);
+            popup.remove();
+        };
+        document.body.append(popup);
+        popup.showModal();
+    };
+    document.addEventListener("click", event => {
+        const link = event.target.closest?.(".dock-card a[data-open-review]");
+        if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (link.origin === location.origin && reviewPath.test(link.pathname)) {
+            event.preventDefault();
+            showReview(link.pathname);
+        }
+    }, true);
+    const autoReview = () => {
+        const marker = document.querySelector(".chat-head-html [data-auto-review]");
+        const path = marker?.dataset.autoReview;
+        if (!path || opened.has(path) || !reviewPath.test(path)) return;
+        if (document.getElementById("briefme-review-popup")) return;
+        opened.add(path);
+        showReview(path);
+    };
+    new MutationObserver(autoReview).observe(document.body, {
+        subtree:true, childList:true, attributes:true, attributeFilter:["data-auto-review"]
+    });
+    autoReview();
+    window.addEventListener("storage", event => {
+        if (event.key === "briefme-review:published" && event.newValue) refreshReview();
+    });
 
     // Gradio 下拉菜单展开后，再次点击箭头不会关闭。捕获本次点击并转为 Esc。
     document.addEventListener("pointerdown", (event) => {
@@ -7203,7 +7383,7 @@ def build_ui() -> gr.Blocks:
     def _select_command(project, business, command):
         cat = _quick_prompt_catalog()
         text, hint = cat[project][business][command]
-        return _quick_prompt_hint_html(hint), text
+        return _quick_prompt_hint_html(hint, text), text
 
     with gr.Blocks(
         title="BriefMe · 多场景数据统计助手",
@@ -8016,9 +8196,8 @@ def build_ui() -> gr.Blocks:
                                 pack_label = "本地数据集"
                             else:
                                 pack_note = (
-                                    "「废钢多标签分类数据集」还没打。"
-                                    "请按日期、按车次打开文件夹删掉不合格图，"
-                                    "再点指令「确认打包多标签」或在对话里发送：确认打包【盛隆】废钢多标签分类数据集。"
+                                    "本次未打多标签包。需要时请选「本地自动筛图打包」，"
+                                    "也可沿用人工筛图后的确认打包。"
                                 )
                                 pack_label = "本地杂质、实例及边缘分割包"
                                 pack_note = result.get("upload_summary", "") + "\n\n" + pack_note
@@ -8546,6 +8725,17 @@ def build_ui() -> gr.Blocks:
                     ),
                 })
                 yield history, session, xlsx, pptx, imgs, None
+            elif mentions_shenglong_screen(user_message):
+                if not (save_dir or "").strip():
+                    # 用户清空路径后，避免沿用之前会话的目录。
+                    history = _normalize_chat_history(history)
+                    history.append({"role": "assistant", "content": "请先在左侧选择盛隆原图保存目录。"})
+                    yield history, session, None, None, [], None
+                    return
+                yield from normal_handler(
+                    user_message, history, session, save_dir,
+                    cancel_event=cancel_event,
+                )
             elif is_ambiguous_multilabel_pack(user_message):
                 xlsx, pptx, imgs = _scan_latest_artifacts()
                 history = _normalize_chat_history(history)
@@ -8721,6 +8911,7 @@ def build_ui() -> gr.Blocks:
                     if last_item.get("role") != "user" and (
                         is_yongfeng_dataset_upload(user_message)
                         or is_yongfeng_image_download(user_message)
+                        or mentions_shenglong_screen(user_message)
                     ):
                         return
 
@@ -8748,11 +8939,12 @@ def build_ui() -> gr.Blocks:
                 sum(1 for item in normalized_hist if item.get("role") == "user") - 1,
             )
             task_title = user_message or str(active_command or "")
+            screening = mentions_shenglong_screen(task_title) and not is_dual_plant_image_or_pack_request(task_title)
             run = new_run(
-                str(active_project or ""),
-                str(active_business or ""),
+                "盛隆钢铁" if screening else str(active_project or ""),
+                "检判原图下载" if screening else str(active_business or ""),
                 task_title,
-                save_dir,
+                None if mentions_shenglong_screen(task_title) else save_dir,
             )
             if upload_state is not None:
                 upload_bar.begin(upload_state, run.run_id)
@@ -8825,8 +9017,7 @@ def build_ui() -> gr.Blocks:
                 run = run_from_dict(
                     last_session.get("current_run") or run.to_dict()
                 )
-                for directory in run.output_dirs:
-                    scan_new_artifacts(run, directory)
+                _scan_task_outputs(run)
                 finalize_run(run, "cancelled")
                 commit_run(last_session, run)
                 raise
@@ -8837,8 +9028,7 @@ def build_ui() -> gr.Blocks:
                 run = run_from_dict(
                     last_session.get("current_run") or run.to_dict()
                 )
-                for directory in run.output_dirs:
-                    scan_new_artifacts(run, directory)
+                _scan_task_outputs(run)
                 finalize_run(run, status)
                 commit_run(last_session, run)
                 error_history = _normalize_chat_history(last_history)
@@ -8863,8 +9053,7 @@ def build_ui() -> gr.Blocks:
                 run = run_from_dict(
                     last_session.get("current_run") or run.to_dict()
                 )
-                for directory in run.output_dirs:
-                    scan_new_artifacts(run, directory)
+                _scan_task_outputs(run)
                 pending_auth = last_session.get("pending_auth")
                 if not pending_auth:
                     finalize_run(run, status)
@@ -8878,7 +9067,7 @@ def build_ui() -> gr.Blocks:
                 _sync_allowed_paths(demo)
                 yield (
                     _prepare_chatbot_history(last_history),
-                    _chat_head_html(running=False, run_id=run.run_id),
+                    _chat_head_html(running=False, run_id=run.run_id, review_run=last_session.get("current_run")),
                     last_session,
                     *out_view,
                     *modal_out,
@@ -9128,6 +9317,8 @@ def build_ui() -> gr.Blocks:
                     )
                     if final_session.pop("_run_cancelled", False):
                         status_str = "cancelled"
+                    elif final_session.pop("_run_failed", False):
+                        status_str = "failed"
 
                 if reply:
                     history.append({"role": "assistant", "content": str(reply)})
@@ -9135,8 +9326,7 @@ def build_ui() -> gr.Blocks:
                 run_data = final_session.get("current_run")
                 if isinstance(run_data, dict):
                     run_obj = run_from_dict(run_data)
-                    for directory in run_obj.output_dirs:
-                        scan_new_artifacts(run_obj, directory)
+                    _scan_task_outputs(run_obj)
                     if not final_session.get("pending_auth"):
                         finalize_run(run_obj, status_str)
                     commit_run(final_session, run_obj)
@@ -9151,7 +9341,7 @@ def build_ui() -> gr.Blocks:
                 _sync_allowed_paths(demo)
                 yield (
                     _prepare_chatbot_history(history),
-                    _chat_head_html(running=False, run_id=resumed_run_id),
+                    _chat_head_html(running=False, run_id=resumed_run_id, review_run=final_session.get("current_run")),
                     final_session,
                     *out_view,
                     *modal_out,
@@ -9163,8 +9353,7 @@ def build_ui() -> gr.Blocks:
                 run_data = ui_session.get("current_run")
                 if isinstance(run_data, dict):
                     run_obj = run_from_dict(run_data)
-                    for directory in run_obj.output_dirs:
-                        scan_new_artifacts(run_obj, directory)
+                    _scan_task_outputs(run_obj)
                     finalize_run(run_obj, "cancelled")
                     commit_run(ui_session, run_obj)
                 raise
@@ -9351,6 +9540,16 @@ def build_ui() -> gr.Blocks:
         for upload in upload_bar.bind(submit_events, session, chatbot):
             upload.then(_refresh_upload_outputs, [session], [image_summary, gallery, image_zip_panel],
                         queue=False, show_progress="hidden", api_visibility="private")
+        def _after_review(current):
+            output = _output_view(current)
+            _sync_allowed_paths(demo)
+            return output[0], output[1], output[2], output[4], output[5], output[6]
+
+        gr.Button("刷新复核结果", elem_id="briefme-review-refresh").click(
+            _after_review, [session],
+            [artifact_summary, artifact_file_panel, image_summary, image_zip_panel, log_summary, log_history_display],
+            queue=False, show_progress="hidden", api_visibility="private",
+        )
         stop_btn.click(
             None,
             None,
@@ -9594,6 +9793,7 @@ def build_ui() -> gr.Blocks:
             methods=["POST"],
             name="briefme_copy_image",
         )
+    mount_review_routes(demo.app)
     _remember_download_dir(DOWNLOADS_ROOT)
     _sync_allowed_paths(demo)
     return demo
@@ -9605,6 +9805,7 @@ GRADIO_SHARE = False
 
 
 if __name__ == "__main__":
+    screening_learning.resume()
     demo = build_ui()
     # 未固定 BRIEFME_PORT 时，由 Gradio 从 7860 起查找可用端口。
     demo.launch(

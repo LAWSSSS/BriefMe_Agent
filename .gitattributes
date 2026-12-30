@@ -17,3 +17,5 @@
 *.gif binary
 *.ico binary
 *.pdf binary
+/docs/media/*.mp4 binary
+/docs/media/*.srt text eol=lf

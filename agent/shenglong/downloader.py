@@ -369,6 +369,7 @@ def iter_download_images(
     progress_callback: Optional[ProgressCallback] = None,
     include_missing_manual: bool = True,
     auto_upload: bool = False,
+    include_sources: bool = False,
 ) -> Iterator[dict]:
     """边下边产出进度事件；最后一条 type=done，含汇总结果。"""
     day_list = parse_requested_dates(
@@ -386,6 +387,7 @@ def iter_download_images(
     zip_paths: list[str] = []
     upload_lines = []
     upload_failed = False
+    source_files: list[str] = []
 
     try:
         with ShenglongClient() as client:
@@ -432,6 +434,8 @@ def iter_download_images(
                     result = download_truck_images(
                         client, rec, detail, cur, output_root, daily_index
                     )
+                    if include_sources:
+                        source_files.extend(str(p) for p in result.saved_files)
                     day.processed += 1
                     day.saved_files += len(result.saved_files) - result.skipped_existing
                     day.skipped_existing += result.skipped_existing
@@ -523,12 +527,13 @@ def iter_download_images(
         "scp_report": format_sync_report([d.__dict__ for d in day_results]),
     }
     writer.finish(summary["failed"] == 0 and not upload_failed)
+    if include_sources:
+        summary["source_files"] = source_files
     yield {
         "type": "done",
         "message": (
             "下载完成。实例/边缘分割包已按主料自动打好。"
-            "「废钢多标签分类数据集」请先按日期、按车次打开文件夹删掉不合格图，"
-            "再在对话里确认打包。"
+            "可以选择本地自动筛图并打包多标签，或沿用人工筛图后的确认打包。"
         ),
         "result": summary,
     }

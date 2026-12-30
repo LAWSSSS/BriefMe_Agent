@@ -52,7 +52,13 @@ def _plant_count(message: str) -> int:
     return int(_has_yongfeng(message)) + int(_has_shenglong(message)) + int(_has_binxin(message))
 
 
+SHENGLONG_REVIEW = re.compile(r"""应用(?:【盛隆】|盛隆)筛图复核并打包\s+["']?(.+\.json)["']?""", re.I)
+
+
 def mentions_both_plants(message: str) -> bool:
+    # 复核文件可以放在名称含其他厂名的上级目录，路径不是第二条业务指令。
+    if SHENGLONG_REVIEW.fullmatch((message or "").strip()):
+        return False
     return _plant_count(message) >= 2
 
 
@@ -64,9 +70,23 @@ def is_yongfeng_multilabel_pack(message: str) -> bool:
     return False
 
 
+def mentions_shenglong_screen(message: str) -> bool:
+    """匹配包括咨询、否定在内的筛图原文，防止误入下载或人工打包分支。"""
+    text = re.sub(r"\s+", "", message or "")
+    return _has_shenglong(text) and bool(
+        re.search(
+            r"(?:自动|智能|离线|只|仅)筛(?:图|选|查|除|掉)|(?:自动|智能)过滤|(?<!人工)(?<!已)筛图|复核意见"
+            r"|初筛|(?:人工|手动|二次|再次)(?:复核|审核|复审)|(?:打开|弹出)(?:人工)?(?:复核|审核)页",
+            text,
+        )
+        and any(t in text for t in ("图", "照片", "多标签", "分类包", "分类数据集", "复核意见"))
+    )
+
+
 def is_shenglong_multilabel_pack(message: str) -> bool:
     if (
-        action_guard(message)
+        mentions_shenglong_screen(message)
+        or action_guard(message)
         or is_help_or_capability_query(message)
         or is_yongfeng_multilabel_pack(message)
         or mentions_both_plants(message)
@@ -150,6 +170,7 @@ def is_dual_plant_image_or_pack_request(message: str) -> bool:
         or _legacy_image_download_shortcut(message)
         or "图像下载" in message
         or "图片下载" in message
+        or mentions_shenglong_screen(message)
     )
 
 
@@ -204,7 +225,8 @@ def is_yongfeng_image_download(message: str) -> bool:
 
 def is_shenglong_image_download(message: str) -> bool:
     if (
-        action_guard(message)
+        mentions_shenglong_screen(message)
+        or action_guard(message)
         or is_help_or_capability_query(message)
         or is_shenglong_multilabel_pack(message)
         or is_yongfeng_image_download(message)
