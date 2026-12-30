@@ -61,7 +61,7 @@ def test_prompts_route_review_without_legacy_packing():
     import app
     prompts = app._quick_prompts()["盛隆钢铁"]["检判原图下载"]
     selected = [p for k, p in prompts.items() if "初筛" in k]
-    assert len(selected) == 3
+    assert selected == [LOCAL]
     for text in [*selected, COMBO, LOCAL, f"下载 {DAY} 的【盛隆】检判原图并自动筛图，人工审核后打包",
                  f"自动筛图复核 {DAY} 的盛隆原图再打包", f"模型初筛已下载的盛隆原图 {DAY} 再人工复审"]:
         assert not is_shenglong_image_download(text) and not is_shenglong_multilabel_pack(text)
@@ -231,7 +231,7 @@ def test_review_endpoints_and_task_output_after_reload(tmp_path, monkeypatch):
     batch.path.with_name("复核.html").write_text("<script>BAD_TEMPLATE</script>", encoding="utf-8")
     with client:
         page = client.get(url)
-        assert page.status_code == 200 and "确认导出 ZIP" in page.text
+        assert page.status_code == 200 and "只导出 ZIP" in page.text and "确认打包并上传金睛" in page.text
         assert "BAD_TEMPLATE" not in page.text and "file:///" not in page.text
         assert page.headers["cache-control"] == "no-store"
         assert client.get(url + "/image/000001?full=true").content == photos[0].read_bytes()

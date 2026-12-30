@@ -50,7 +50,7 @@ def batch(tmp_path):
     return Approval(Path(result["manifest"]), **result["approval"])
 
 
-def open_live(page, batch):
+def open_live(page, batch, upload=None):
     """拦截页面请求，不连接外网。调用实际的图片读取和打包逻辑。"""
     url = ORIGIN + "/review"
 
@@ -66,6 +66,8 @@ def open_live(page, batch):
             return route.fulfill(json=learning.status())
         if request.url == url + "/export" and request.method == "POST":
             return route.fulfill(json=batch.publish(request.post_data_json))
+        if request.url == url + "/upload" and request.method == "POST" and upload:
+            return route.fulfill(json=upload(request.post_data_json))
         return route.abort()
 
     page.route("**/*", respond)
@@ -210,6 +212,7 @@ def test_feedback_only_mobile_confirmation_and_resume(page, batch):
     assert not feedback.storage().exists()
     page.click("#export")
     assert "只保存审核结果" in page.inner_text("#publishTitle")
+    assert page.locator("#sendClass").is_hidden()
     assert "待复核定稿 8 张" in page.inner_text("#publishBody")
     page.click("#cancelPublish")
     assert not feedback.storage().exists()
@@ -258,3 +261,45 @@ def test_center_explicit_agreement_and_offline_queue(page, tmp_path, monkeypatch
     page.locator("#exportLearning").filter(has_text="本机待补传 1 批").wait_for()
     assert learning.status()["pending"] == 1
     assert job.download(job._current(), "feedback")[0].is_file()
+
+@pytest.mark.parametrize("local_first", [False, True])
+def test_confirm_classification_or_export_then_retry(page, tmp_path, local_first):
+    job, _ = setup_batch(tmp_path)
+    calls = []
+
+    def upload(payload):
+        calls.append(payload)
+        assert job._current() and payload == {
+            "batch": job.batch, "revision": job._current(), "keep": 2, "confirm": True, "target": 26999,
+        }
+        return {"target": 26999, "ok": len(calls) > 1, "revision": job._current(),
+                "error": "" if len(calls) > 1 else "暂时离线", "days": []}
+
+    page.set_viewport_size({"width": 390 if local_first else 1280, "height": 844})
+    open_live(page, job, upload)
+    page.click("#export")
+    assert page.inner_text("#sendClass") == "确认打包并上传金睛"
+    assert "金睛分类库 26999" in page.inner_text("#publishBody")
+    assert not calls and not job.directory.exists()
+    if local_first:
+        page.click("#confirmPublish")
+        page.get_by_text("金睛 26999 · 本次仅导出到本机").wait_for()
+        assert not calls and len(list(job.directory.rglob("*.zip"))) == 2
+        page.click("#cancelPublish")
+        page.click("#last")
+        assert page.inner_text("#sendClass") == "确认上传到金睛"
+    page.click("#sendClass")
+    page.get_by_text("暂时离线").wait_for()
+    assert len(calls) == 1 and page.inner_text("#sendClass") == "核对并补传到金睛"
+    assert page.locator("#publish").evaluate("x=>x.scrollWidth<=x.clientWidth")
+    page.click("#sendClass")
+    page.get_by_text("金睛 26999 · 已核对入库").wait_for()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert page.locator("#sendClass").is_hidden()
+    assert len(list(job.directory.rglob("*.zip"))) == 2
+    page.click("#cancelPublish")
+    page.click('[data-mode=all]')
+    page.locator(".actions .drop").first.click()
+    page.click("#last")
+    assert page.locator("#sendClass").is_hidden()
+    assert "不包含此后改选" in page.inner_text("#publishBody")
