@@ -19,6 +19,19 @@ from agent.shenglong.screen.batch import iter_screen
 from agent.shenglong.screen.engine import ScreeningModel
 from agent.task_control import check_cancelled
 
+REVIEW_COMMAND = "本地初筛、复核并上传分类图"
+REVIEW_PROMPT = "初筛保存目录下全部日期的【盛隆】检判原图并打开人工复核页"
+
+
+def next_step(result):
+    if result.get("upload_failed") or result.get("failed"):
+        return "第 1 步尚未完成。请先核对失败项，用相同日期和路径重试。"
+    if not (result.get("success") or result.get("skipped_existing")):
+        return "本次没有取得原图，请核对下载日期和保存路径。"
+    return (f"第 1 步完成。保持保存路径不变，选择「{REVIEW_COMMAND}」。"
+            "将初筛全部日期的原图，人工确认后再上传分类图到金睛 26999。")
+
+
 GUIDE = (
     "在左侧选择盛隆原图下载目录，再发送「初筛 2026-12-25 的【盛隆】检判原图并打开人工复核页」。"
     "可把日期改成「全部日期」。仅筛图时发「只筛图 2026-12-25 的【盛隆】检判原图」。"

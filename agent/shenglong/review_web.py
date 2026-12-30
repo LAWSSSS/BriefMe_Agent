@@ -107,7 +107,9 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
         if not _local(request, key):
             return _error("请从本机 BriefMe 打开复核页。", 403)
         try:
-            return HTMLResponse(lookup(key)[1].page(), headers=_HEADERS)
+            from .review_upload import last_report
+            review = lookup(key)[1]
+            return HTMLResponse(review.page(upload_report=last_report(review, review._current())), headers=_HEADERS)
         except (ValueError, OSError, KeyError, TypeError):
             return HTMLResponse(
                 '<html lang="zh-CN"><meta charset="utf-8"><title>复核页无法打开</title>'
@@ -154,6 +156,31 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
                 result["recorded"] = False
         return JSONResponse(result, headers=_HEADERS)
 
+    def upload(request: Request, key: str, payload: dict):
+        if not _local(request, key):
+            return _error("请从本机复核页确认上传。", 403)
+        from .review_upload import submit
+        try:
+            run_id, review = lookup(key)
+            report = submit(review, payload)
+        except (KeyError, TypeError):
+            return _error("未找到原任务，请从输出中心重新打开。", 404)
+        except (ValueError, OSError, zipfile.BadZipFile, RuntimeError):
+            return _error("无法上传。请核对最新定稿、分类包和原图，确认没有其他窗口正在提交。", 409)
+        if on_complete:
+            try:
+                def record(run):
+                    for item in run.artifacts:
+                        if (item.source_tool == _EXPORT and item.kind == "zip"
+                                and item.metadata.get("review") == report["revision"]):
+                            item.metadata["classification_status"] = "verified" if report["ok"] else "unconfirmed"
+                    artifacts.append_step(run, report["summary"] + report["error"])
+
+                artifacts.update_finished_run(run_id, record)
+            except Exception:
+                _log.exception("登记金睛分类上传结果失败")
+        return JSONResponse(report, headers=_HEADERS)
+
     def download(request: Request, key: str, revision: str, name: str):
         if not _local(request, key):
             return _error("请从本机打开。", 403)
@@ -165,7 +192,8 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
 
     for suffix, endpoint, method in (
         ("", page, "GET"), ("/image/{uid}", image, "GET"), ("/training", training, "GET"),
-        ("/export", publish, "POST"), ("/files/{revision}/{name}", download, "GET"),
+        ("/export", publish, "POST"), ("/upload", upload, "POST"),
+        ("/files/{revision}/{name}", download, "GET"),
     ):
         app.add_api_route(path + suffix, endpoint, methods=[method], include_in_schema=False,
                           name="shenglong_review_" + endpoint.__name__)

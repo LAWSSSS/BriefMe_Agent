@@ -102,6 +102,11 @@ body:has(dialog[open]){overflow:hidden}
 .day-row>span{color:var(--muted);font-size:13px}.day-row>strong{font-size:15px}
 .day-row a,.downloads a{color:var(--blue);font-weight:600;text-underline-offset:4px}
 .publish-footer{margin-top:20px;justify-content:flex-end}
+#publish .transfer{margin-top:14px;border:1px solid #b7d2f6;background:#f0f6ff;color:#1d4783;padding:12px 14px;border-radius:10px;line-height:1.6}
+#publish .transfer p{font-size:13px;margin:4px 0 0}#publish .transfer .warn{color:var(--red)}
+#publish .transfer details{font-size:13px;margin-top:6px}#publish .transfer summary{cursor:pointer}
+#sendClass{background:#096b5c;border-color:#096b5c}
+@media(max-width:520px){#sendClass{width:100%}.publish-footer button{flex:1 0 auto}}
 .downloads{font-size:13px;gap:12px 18px}.folder-path{display:block;user-select:all;color:var(--muted);margin-top:12px;font-size:12px}
 #publicationError{margin-top:12px}.live #blank{padding:30px 10px}.live #zoom{width:min(1100px,95vw)}
 .live #zoom img{height:min(58vh,55vw);max-height:58dvh}.live .photo img{font-size:12px}
@@ -175,7 +180,7 @@ body:has(dialog[open]){overflow:hidden}
 <header><div>
 <nav><div class="brand"><span class="logo"><svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="6" rx="1"/><path d="M7 9v8h6M11 6h6v8"/><rect x="13" y="14" width="8" height="6" rx="1"/></svg></span>BriefMe<span>盛隆钢铁 / 多标签分类</span></div><small id="version"></small></nav>
 <div class="workflow" id="workflow" hidden>
-<div><span class="done">✓ 模型初筛</span><span>›</span><b>02　人工复核</b><span>›</span><span>03　导出分类包</span></div>
+<div><span class="done">✓ 模型初筛</span><span>›</span><b>人工复核</b><span>›</span><span>分类打包与上传</span></div>
 <span id="draft" role="status"></span></div>
 <h1>检判原图复核</h1>
 <p id="intro"></p>
@@ -242,7 +247,8 @@ body:has(dialog[open]){overflow:hidden}
 <div id="publishBody"></div>
 <p id="publicationError" role="alert" hidden></p>
 <div class="publish-footer"><button id="cancelPublish">继续复核</button>
-<button id="confirmPublish" class="primary">确认导出 ZIP</button></div>
+<button id="confirmPublish">只导出 ZIP</button>
+<button id="sendClass" class="primary" hidden>确认打包并上传金睛</button></div>
 </dialog>
 <script id="source" type="application/json"><!--DATA--></script>
 <script>
@@ -373,10 +379,10 @@ if(!packs.length && !meta.scan_only)setText("intro","本次没有图片通过筛
 setText("paths",packs.length?"本批分类包位于本页同级的「日期 / datasets」内，共 "+packs.length+" 个。":"");
 if(live){
  $("workflow").hidden=false;$("backup").hidden=false;
- setText("intro","模型已预选 "+items.filter(r=>r.decision==="keep").length+" 张。先看待复核图，也可以在入包和不入包两组改选。确认前不会生成新的分类包。");
+ setText("intro","模型已预选 "+items.filter(r=>r.decision==="keep").length+" 张。先看待复核图，也可以在入包和不入包两组改选。核对后可上传金睛或只导出 ZIP。");
  setText("instructionTitle","如何改选、保存草稿和导出");
  $("instructions").querySelector("p").textContent="点缩略图可看大图。方向键切换，按 K 入包、D 不入包，自动切到下一张。点「还原」撤销改选。草稿只在当前浏览器的同一地址保存。换电脑前可另存复核意见。";
- setText("how","点「导出分类包」查看本批全部日期的入包数量。确认后按日生成 ZIP。全部排除时可点「只保存审核结果」。未处理的待复核图和待补料型图不入包，原图与旧包保留。");
+ setText("how","点「核对分类图」查看全部日期的入包数量。可以确认打包并上传金睛，也可以只导出 ZIP。全部排除时可点「只保存审核结果」。未处理的待复核图和待补料型图不入包，原图与旧包保留。");
 }else if(meta.offline_copy){
  setText("intro","这是初筛时保存的离线副本。请从 BriefMe 重新打开复核页，确认导出后会自动收集改判图。此副本可另存复核意见。");
 }
@@ -399,7 +405,7 @@ function counts(){
  if(live){
   $("last").hidden=!previous;
   exportReady=(!!n.keep||!!n.changed||!!previous)&&!busy;
-  setText("export","导出分类包（"+n.keep+" 张）");
+  setText("export",n.keep?"核对分类图（"+n.keep+" 张）":"只保存审核结果");
  }else{
   exportReady=!!n.changed||meta.scan_only||items.some(r=>r.manual);
   setText("export","导出复核意见（"+n.changed+"）");
@@ -642,12 +648,13 @@ function backup(){
 }
 $("backup").onclick=backup;
 $("export").onclick=live?confirmReview:backup;
-const publish=$("publish"),confirmButton=$("confirmPublish"),body=$("publishBody");
+const publish=$("publish"),confirmButton=$("confirmPublish"),sendClass=$("sendClass"),body=$("publishBody");
 $("last").onclick=()=>showResult(previous);
 $("cancelPublish").onclick=()=>{if(!busy)publish.close()};
 publish.oncancel=e=>{if(busy)e.preventDefault()};
 function prepareDialog(title){
  setText("publishTitle",title);
+ sendClass.hidden=true;sendClass.onclick=null;
  body.replaceChildren();
  $("publicationError").hidden=true;
  if(!publish.open)publish.showModal();
@@ -681,16 +688,31 @@ function confirmReview(){
  body.append(panel);
  confirmButton.hidden=false;
  setText("cancelPublish","继续复核");
- setText("confirmPublish",keep?"确认导出 ZIP":"确认保存审核结果");
+ setText("confirmPublish",keep?"只导出 ZIP":"确认保存审核结果");
+ if(keep){
+  const box=make("div","transfer","");
+  box.append(make("b","","金睛分类库 26999 · "+keep+" 张"),
+             make("p","","请确认已核对全部入包图，包括保留的模型预选。按天上传，按图名跳过已有图片。改选不会删除金睛已有的图。"));
+  body.append(box);
+ }
  const payload={batch:meta.batch,revision:previous?.revision||"",keep,changes:{...choices},confirm:true};
  if(!keep)payload.feedback_only=true;
- confirmButton.onclick=()=>publishReview(payload);
+ confirmButton.onclick=()=>publishReview(payload,false);
+ if(keep){
+  sendClass.hidden=false;sendClass.textContent="确认打包并上传金睛";
+  sendClass.onclick=()=>publishReview(payload,true);
+ }
  $("cancelPublish").focus();
 }
-async function publishReview(payload){
+function setBusy(value){
+ busy=value;sendClass.disabled=value;confirmButton.disabled=value;$("cancelPublish").disabled=value;
+}
+async function publishReview(payload,upload){
  if(busy)return;
- busy=true;confirmButton.disabled=true;$("cancelPublish").disabled=true;
- $("publicationError").hidden=true;setText("confirmPublish",payload.feedback_only?"正在核对回流原图…":"正在核对原图并打包…");
+ setBusy(true);
+ $("publicationError").hidden=true;
+ if(upload)sendClass.textContent="正在核对原图并打包…";
+ else setText("confirmPublish",payload.feedback_only?"正在核对回流原图…":"正在核对原图并打包…");
  try{
   const response=await fetch(endpoint+"/export",{
    method:"POST",headers:{"Content-Type":"application/json","X-BriefMe-Review":"confirm"},
@@ -707,15 +729,61 @@ async function publishReview(payload){
    localStorage.setItem("briefme-review:published",String(Date.now()));
   }catch(_){}
   if(parent!==window)parent.postMessage("briefme-review:exported",location.origin);
-  showResult(reply);
+  if(upload)await sendPackages(reply);
+  else showResult(reply);
  }catch(_){
   setText("publicationError","未收到导出结果。请检查 BriefMe 是否仍在运行。可重试，同一选择不会重复打包。");
   $("publicationError").hidden=false;
  }finally{
-  busy=false;confirmButton.disabled=false;$("cancelPublish").disabled=false;
-  if(!$("publicationError").hidden)setText("confirmPublish","重新导出");
+  setBusy(false);
+  if(!$("publicationError").hidden){
+   setText("confirmPublish",payload.feedback_only?"重新保存审核结果":"只导出 ZIP");
+   sendClass.textContent="确认打包并上传金睛";
+  }
   render();
  }
+}
+async function sendPackages(result){
+ if(dirty||!result.keep||result.revision!==previous?.revision)return;
+ setBusy(true);
+ try{
+  sendClass.textContent="正在核对金睛入库…";
+  setText("publishTitle","已保存到本机 · 正在上传金睛");
+  const response=await fetch(endpoint+"/upload",{
+   method:"POST",headers:{"Content-Type":"application/json","X-BriefMe-Review":"confirm"},
+   body:JSON.stringify({batch:meta.batch,revision:result.revision,keep:result.keep,confirm:true,target:26999}),
+   credentials:"same-origin",cache:"no-store"
+  });
+  const report=await response.json();
+  if(response.ok&&report.revision===result.revision&&report.target===26999){
+   result.upload=report;
+   if(parent!==window)parent.postMessage("briefme-review:exported",location.origin);
+  }else result.upload={error:report.error||"金睛未确认入库，请核对后重试。"};
+ }catch(_){
+  result.upload={error:"未收到上传回执。请先核对平台任务，再从本页补传。"};
+ }finally{
+  setBusy(false);showResult(result);
+ }
+}
+function showTransfer(result){
+ const report=result.upload;
+ const box=make("div","transfer","");
+ box.setAttribute("role","status");
+ box.append(make("b","",report?.ok?"金睛 26999 · 已核对入库":report?"金睛 26999 · 尚未全部确认":"金睛 26999 · 本次仅导出到本机"));
+ if(report?.summary)box.append(make("p","",report.summary));
+ if(report?.days?.length){
+  const details=make("details","","");
+  details.append(make("summary","","查看按日结果"));
+  for(const d of report.days)details.append(make("p","",d.date+" · "+d.note+(d.job?" · 任务 "+d.job:"")));
+  box.append(details);
+ }
+ if(report?.error||report?.warning)box.append(make("p","warn",report.error||report.warning));
+ if(!dirty&&!report?.ok){
+  box.append(make("p","","可提交本版 "+result.keep+" 张入包图。按图名去重，不删除平台原有图片。"));
+  sendClass.hidden=false;sendClass.textContent=report?"核对并补传到金睛":"确认上传到金睛";
+  sendClass.onclick=()=>sendPackages(result);
+ }
+ body.append(box);
 }
 function showResult(result){
  prepareDialog(result.keep?"已导出 "+result.keep+" 张 · "+result.days.length+" 个分类包":"已保存审核结果 · 未生成 ZIP");
@@ -733,6 +801,7 @@ function showResult(result){
  docs.append(link("csv","下载最终明细 CSV"),link("changes","下载复核意见 JSON"));
  body.append(make("p","",dirty?"下方为上次导出的文件，不包含此后改选。":result.keep?"分类包已保存到本机。可在下方按日期取用。":"本次没有入包图，原图与历史版本均保留。"),
              list,docs,make("code","folder-path",result.directory));
+ if(result.keep)showTransfer(result);
  const f=result.feedback;
  if(f){
   const panel=make("div","feedback-box","");

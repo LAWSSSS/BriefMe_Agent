@@ -122,6 +122,7 @@ from agent.shenglong.downloader import (
 )
 from agent.shenglong.packager import pack_multilabel_from_disk as pack_shenglong_multilabel
 from agent.shenglong.review_web import mount_review_routes, review_url
+from agent.shenglong.screen_route import REVIEW_COMMAND, REVIEW_PROMPT, next_step as shenglong_next_step
 from agent.shenglong.screen import learning as screening_learning
 from agent.yongfeng.downloader import (
     iter_download_images as iter_yongfeng_images,
@@ -876,7 +877,13 @@ def _output_status(run: Dict) -> str:
     if review_url(run):
         reviewed = [a for a in run["artifacts"] if a.get("source_tool") == "export_shenglong_review"]
         if reviewed:
-            return "已导出分类包" if any(a.get("kind") == "zip" for a in reviewed) else "已保存审核结果"
+            packages = [a for a in reviewed if a.get("kind") == "zip"]
+            if not packages:
+                return "已保存审核结果"
+            states = {(a.get("metadata") or {}).get("classification_status") for a in packages}
+            if states == {"verified"}:
+                return "分类图已核对入库"
+            return "分类图待核对" if "unconfirmed" in states else "已导出分类包"
         return "待人工复核"
     return _status_label(str(run.get("status") or ""))
 
@@ -1792,46 +1799,13 @@ def _quick_prompt_catalog(
             "检判原图下载": {
                 "下载检判原图并上传金睛": (
                     f"下载 {yesterday} 的【盛隆】检判原图",
-                    download_hint(
-                        "【盛隆】检判原图",
-                        "自动上传杂质、实例分割和边缘标注数据到金睛，不上传分类包和多标签包。",
-                    ),
+                    "第 1 步 · 按日期下载检判原图，按天上传杂质、实例分割和边缘标注数据。分类图留到第 2 步复核。\n"
+                    f"默认昨天。可改成 {complete_week_start} 到 {complete_week_end}，或用顿号列出多天。",
                 ),
-                "下载并初筛，人工复核后导出": (
-                    f"下载 {yesterday} 的【盛隆】检判原图并初筛，打开人工复核页",
-                    "只复核本次下载和续传的原图。初筛后自动弹出页面，确认后才按天生成分类 ZIP。原图同步和分割包照常，不上传金睛。",
-                ),
-                "本地初筛并复核（指定日期）": (
-                    f"初筛 {yesterday} 的【盛隆】检判原图并打开人工复核页",
-                    "读取本地原图，支持连续日期和多个日期。在弹出的复核页里确认并导出分类包。",
-                ),
-                "本地初筛并复核（全部日期）": (
-                    "初筛保存目录下全部日期的【盛隆】检判原图并打开人工复核页",
-                    "只读保存目录中的原图。模型先预选，人工确认后按天导出多标签分类包。",
-                ),
-                "下载并自动筛图打包（指定日期）": (
-                    f"下载 {yesterday} 的【盛隆】检判原图并自动筛图打包多标签",
-                    "从业务系统下载，沿用原图同步和分割包流程。仅对本次取得的原图做本地筛选，按天另存多标签包，不上传金睛。",
-                ),
-                "本地自动筛图打包（指定日期）": (
-                    f"自动筛图并打包 {yesterday} 的【盛隆】检判原图",
-                    "用左侧目录里的原图，支持连续日期或用顿号列出多天。只将通过的照片打包，其余可在复核页查看。",
-                ),
-                "本地自动筛图打包（全部日期）": (
-                    "自动筛图并打包保存目录下全部日期的【盛隆】检判原图",
-                    "遍历保存目录内的日期和车次。原图和旧包都会保留，每次生成独立的分类包和复核页。",
-                ),
-                "只筛图（指定日期）": (
-                    f"只筛图 {yesterday} 的【盛隆】检判原图",
-                    "离线查看筛选结果，生成复核页和明细，本次不打包。",
-                ),
-                "人工筛图后打包多标签（全部日期）": (
-                    "确认打包保存目录下全部已筛完的【盛隆】废钢多标签分类数据集",
-                    "手工整理后按每天目录内的全部原图打包。此操作不读取自动筛图结果。",
-                ),
-                "人工筛图后打包多标签（指定日期）": (
-                    f"确认打包 {yesterday} 的【盛隆】废钢多标签分类数据集",
-                    "手工整理后按指定日期目录内的全部原图打包。此操作不读取自动筛图结果。多天用「、」隔开。",
+                REVIEW_COMMAND: (
+                    REVIEW_PROMPT,
+                    "第 2 步 · 第 1 步完成后，保持相同的原图保存目录。初筛覆盖全部日期，包含以前下载的原图。\n"
+                    "在复核页核对入包图片，确认后按天打包上传金睛 26999。离线时可只导出到本机。",
                 ),
             },
             "废钢检判": {
@@ -8108,7 +8082,7 @@ def build_ui() -> gr.Blocks:
             if site == "shenglong" and "MINIO图像下载" in message:
                 note = "已改为走 3000 业务系统，不再扫描 MinIO 桶。\n"
             if site == "shenglong":
-                note += "每天下载完成后自动上传杂质、实例分割和边缘标注数据至金睛，分类包不上传。\n"
+                note += "第 1 步按日上传杂质、实例分割和边缘标注数据至金睛，分类图留到第 2 步复核。\n"
             if site == "yongfeng":
                 note = "下载完成后自动上传杂质、料型实例和边缘包到金睛，分类包仅存本地。\n"
             if site == "binxin":
@@ -8195,10 +8169,7 @@ def build_ui() -> gr.Blocks:
                                 pack_note = "分类包仅存本地。\n" + result.get("upload_summary", "")
                                 pack_label = "本地数据集"
                             else:
-                                pack_note = (
-                                    "本次未打多标签包。需要时请选「本地自动筛图打包」，"
-                                    "也可沿用人工筛图后的确认打包。"
-                                )
+                                pack_note = shenglong_next_step(result)
                                 pack_label = "本地杂质、实例及边缘分割包"
                                 pack_note = result.get("upload_summary", "") + "\n\n" + pack_note
                                 if result.get("upload_failed") or result.get("failed"):

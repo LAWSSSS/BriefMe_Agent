@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -18,6 +19,7 @@ from .engine import BLOCKED, MODEL_SHA256, REASONS, VERSION
 from .review import _json
 
 _PUBLISH = threading.Lock()
+_UPLOADING = set()
 _REVISION = re.compile(r"[a-f0-9]{24}")
 _SUMMARY = "复核意见.json"
 _CSV = "筛图明细.csv"
@@ -133,13 +135,15 @@ class Approval:
             "directory": str(folder), "feedback": feedback.counts(rows),
         }
 
-    def page(self):
+    def page(self, *, upload_report=None):
         self._snapshot()
         revision = self._current()
         rows, previous = self.rows, None
         if revision:
             folder, rows = self._published(revision)
             previous = self._result(folder, rows)
+            if upload_report and upload_report.get("revision") == revision:
+                previous["upload"] = upload_report
             if sum(previous["feedback"].values()) and not (folder / feedback.FOLDER / feedback.INDEX).exists():
                 previous.pop("feedback")  # 兼容尚未补登记的历史导出
         meta = dict(self.meta, live=True, reasons=REASONS, previous=previous, learning=learning.status())
@@ -177,6 +181,28 @@ class Approval:
                     if z.read(name) != _read_checked(self.root, r):
                         raise ValueError("已有分类包的图片内容不符。")
 
+    @contextmanager
+    def approved_packages(self, batch, revision, keep):
+        """仅允许提交当前人工定稿。核对所有日包后才开始联网，其他批次仍可导出。"""
+        with _PUBLISH:
+            self._snapshot()
+            if (batch != self.batch or not isinstance(revision, str) or not revision
+                    or revision != self._current() or type(keep) is not int or keep <= 0):
+                raise ValueError("复核版本已改变或没有入包图，请刷新后重新核对。")
+            if self.path in _UPLOADING:
+                raise ValueError("本批正在上传，请等待结果。")
+            folder, rows = self._published(revision)
+            result = self._result(folder, rows)
+            if result["keep"] != keep:
+                raise ValueError("本次入包数量与定稿不一致。")
+            _UPLOADING.add(self.path)
+        try:
+            self._check_existing(folder, rows)
+            yield [(folder / d["date"] / "datasets" / DATASET, d["keep"]) for d in result["days"]]
+        finally:
+            with _PUBLISH:
+                _UPLOADING.discard(self.path)
+
     def publish(self, request):
         expected = {"batch", "changes", "revision", "confirm", "keep"}
         only = isinstance(request, dict) and request.get("feedback_only") is True
@@ -194,6 +220,8 @@ class Approval:
                 or (only and not sum(result["feedback"].values()) and not request["revision"])):
             raise ValueError("请核对入包数量。全部排除时，请单独确认保存审核结果。")
         with _PUBLISH:
+            if self.path in _UPLOADING:
+                raise ValueError("本批正在上传金睛，请在完成后再导出改选。")
             if self.directory.resolve() != self.directory or target.is_symlink():
                 raise ValueError("导出目录不可用。")
             latest = self._current()

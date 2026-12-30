@@ -63,7 +63,7 @@ from agent.bxsteel.packager import (
 )
 from agent.shenglong.downloader import download_images_by_date_range
 from agent.shenglong.packager import pack_multilabel_from_disk
-from agent.shenglong.screen_route import parse_screen_request, run_screen_request
+from agent.shenglong.screen_route import next_step as shenglong_next_step, parse_screen_request, run_screen_request
 from agent.yongfeng.downloader import (
     download_images_by_date_range as download_yongfeng_images_by_date_range,
 )
@@ -378,7 +378,7 @@ def _build_system_prompt() -> str:
         "   必须带上保存路径；路径可来自用户原文或页面「保存路径」输入框。\n"
         "   单日：start_date=end_date；连续区间：start_date 到 end_date；"
         "   多个不连续日期（顿号/逗号分隔）：填 dates 数组，不要把中间天补进去。\n"
-        "   普通下载不生成多标签分类包。用户可另发自动筛图指令。用户明确表示已人工筛图、确认打包且指明盛隆时"
+        "   普通下载后，引导用户选择「本地初筛、复核并上传分类图」，金睛分类上传须在复核页确认。用户明确表示已人工筛图、确认打包且指明盛隆时"
         "   再调用 pack_shenglong_multilabel。实例/边缘分割包由下载流程自动生成。\n"
         "9. 用户说【下载永锋检判原图】或【永锋】+【检判原图/智能判级照片/图像下载/MINIO图像下载/3000网站图像下载】（且不是烧结矿、不是盛隆）\n"
         "   → 走 download_yongfeng_images。只走永锋 srape-steel，不要走盛隆 3000、不要走烧结矿报表。\n"
@@ -642,7 +642,7 @@ class SteelCoilAgent:
         if request.interactive:
             emit("模型初筛完成，等待人工复核。")
             return summary + (
-                "\n\n在弹出的复核页改选，点「导出分类包」核对每天的张数，再确认导出。"
+                "\n\n在弹出的复核页改选后点「核对分类图」，确认各日期的入包数量。可直接打包并上传金睛 26999，也可只导出 ZIP。"
                 "关闭后可在输出中心的「文档」或「日志」中重新打开。"
             ), session
         emit("筛图结果已生成。可在输出中心的「文档」中打开复核页。")
@@ -2110,8 +2110,7 @@ class SteelCoilAgent:
             f"- 本地杂质和分割训练包：\n{zip_lines}\n"
             f"{result.get('upload_summary', '')}\n"
             f"{scp_text}\n"
-            f"需要多标签包时，发送「自动筛图并打包 {date_label} 的【盛隆】检判原图」。"
-            "也可以沿用人工筛图后的确认打包。"
+            f"{shenglong_next_step(result)}"
         )
         return {
             "summary_text": text,
