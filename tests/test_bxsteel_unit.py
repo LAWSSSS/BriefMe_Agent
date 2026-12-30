@@ -35,13 +35,15 @@ def test_create_settings():
     assert s.cache_dir.exists()
 
     # 自定义下载目录 & base_url
-    custom = create_settings(
-        username="u", password="p",
-        base_url="http://10.0.0.1:9090",
-        download_dir="/tmp/test_bx_dl",
-    )
-    assert custom.base_url == "http://10.0.0.1:9090"
-    assert custom.download_dir == Path("/tmp/test_bx_dl").resolve()
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as directory:
+        custom = create_settings(
+            username="u", password="p",
+            base_url="http://10.0.0.1:9090",
+            download_dir=directory,
+        )
+        assert custom.base_url == "http://10.0.0.1:9090"
+        assert custom.download_dir == Path(directory).resolve()
     print("create_settings OK")
 
 

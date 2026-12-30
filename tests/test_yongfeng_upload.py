@@ -187,6 +187,8 @@ class _FakeClient(AthenaClient):
         from config.settings import settings as _settings
 
         self.cfg = replace(_settings.yongfeng_upload, job_poll_interval=0)
+        self._refresh_token = ""
+        self._token_obtained_at = 0.0
         self.dataset_id = dataset_id
         self.dataset_ids = dataset_ids or {}
         self.statuses = list(statuses or [2, 3])
@@ -1170,7 +1172,7 @@ def test_legacy_pending_formats_do_not_replay(tmp_path):
     directory = tmp_path / "2026-09-01" / "datasets"
     z = _mkzip(directory, "重废1_实例分割数据集.zip")
     pending = directory / upload.PENDING_FILE_NAME
-    row = f"{z.name}\t永锋-重废1\t{{}}\t42\t2026-09-01"
+    row = f"{z.name}\t永锋-重废1\t{{}}\t28422\t2026-09-01"
     pending.write_text(row.format("UNKNOWN"), encoding="utf-8")
     client = _FakeClient()
     assert "UNKNOWN" in upload_zips_for_dates(str(tmp_path), client=client)["summary_text"]

@@ -212,7 +212,7 @@ def test_ui_denied_upload_does_not_fall_through_to_agent(tmp_path, monkeypatch):
     for message in ("永锋 2026-09-01 的数据集上传成功了吗？",
                     "只上传永锋数据集 2026-09-01，不要上传 2026-09-02"):
         history = [{"role": "user", "content": message}]
-        frames = list(route("", history, {}, str(tmp_path), None, "永锋钢铁", "废钢检判", ""))
+        frames = list(route("", history, {}, str(tmp_path), "永锋钢铁", "废钢检判", ""))
         assert "未" in str(frames[-1][0][-1]["content"])
         assert not frames[-1][2].get("pending_auth")
     blocked.assert_not_called()
@@ -545,6 +545,7 @@ def test_modal_minimal_ui_and_unchecked_remember_does_not_persist(
         },
     }
     ephemeral = {
+        YONGYOU_BINXIN: ("mock", "mock"),
         SAIDI_BINXIN: (
             state["verified"][SAIDI_BINXIN]["username"],
             state["verified"][SAIDI_BINXIN]["password"],
@@ -984,7 +985,7 @@ def test_missing_shenglong_and_yongfeng_creds_set_pending_auth(
     assert "登录窗口" in reply2
     pending2 = session2.get("pending_auth")
     assert pending2 is not None
-    assert pending2["systems"] == [YONGFENG_SCRAP]
+    assert pending2["systems"] == [YONGFENG_SCRAP, YONGFENG_UPLOAD]
     assert pending2["tool_name"] == "download_yongfeng_images"
 
 

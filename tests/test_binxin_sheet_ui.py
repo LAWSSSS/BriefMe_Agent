@@ -360,7 +360,7 @@ def test_gradio_submission_and_registered_png_routes(local, report, monkeypatch,
     first = handlers["_sync_append"].fn(PROMPT, [], state)
     assert len(first) == len(handlers["_sync_append"].outputs)
     route = handlers["_cancelled_route_handler"].fn
-    frames = list(route("", first[1], {}, "", None, "镔鑫钢铁", "废钢检判", "", state))
+    frames = list(route("", first[1], {}, "", "镔鑫钢铁", "废钢检判", "", state))
     history, _, session = frames[-1][:3]
     assert session["current_run"]["status"] == "success"
     result = list(handlers["ask"].fn(session, history, state))

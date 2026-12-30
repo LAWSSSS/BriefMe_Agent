@@ -27,8 +27,9 @@ def test_whitelist(url):
 
 
 def test_root_isolated(monkeypatch, tmp_path):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert config.sync_root() == tmp_path / "BriefMe" / "sheet_sync" / config.DOC_ID
+    outside = config.Path.cwd().parent / tmp_path.name
+    monkeypatch.setenv("LOCALAPPDATA", str(outside))
+    assert config.sync_root() == outside / "BriefMe" / "sheet_sync" / config.DOC_ID
     monkeypatch.setenv("LOCALAPPDATA", str(config.Path.cwd()))
     with pytest.raises(ValueError):
         config.sync_root()

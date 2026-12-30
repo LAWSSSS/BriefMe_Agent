@@ -240,6 +240,8 @@ def _sinter_periods(message: str, followup: bool = False):
     )
     if match and not any(word in text for word in ("上传", "同步")):
         value = match[1]
+        if re.search(r"\d+月\d+日", value):
+            return None  # 保留原有自然语言日期解析路径
     elif followup and re.fullmatch(r"昨天|昨日|近7天|近一周|上周|[\d./、，,年月日到至~～-]+", text):
         value = text
     else:

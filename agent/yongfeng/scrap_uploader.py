@@ -86,6 +86,11 @@ _DEFAULT_FIXED_DATASET_IDS: Dict[str, int] = {
 
 
 def _fixed_dataset_id(dataset_name: str) -> Optional[int]:
+    cfg = settings.yongfeng_upload
+    if dataset_name == cfg.light_dataset_name:
+        if cfg.light_dataset_id == 27942 or "分类" in dataset_name:
+            return None
+        return cfg.light_dataset_id
     return _DEFAULT_FIXED_DATASET_IDS.get(dataset_name)
 
 
@@ -612,7 +617,7 @@ def plan_day_zips(datasets_dir: Path, allowed_paths=None) -> List[ZipPlan]:
                 material = "统料1厚剪" if prefix == "统料1" else prefix
                 dataset_name = f"永锋-{material}边缘标注"
             else:
-                dataset_name = f"永锋-{prefix}"
+                dataset_name = settings.yongfeng_upload.light_dataset_name if prefix == "轻薄料" else f"永锋-{prefix}"
             if not _fixed_dataset_id(dataset_name):
                 plans.append(ZipPlan(zip_path, skip=True, reason="无对应金睛入口，未上传"))
                 continue
