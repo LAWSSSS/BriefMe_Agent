@@ -197,7 +197,7 @@ def _duration(started, finished):
     return (f"{span // 60} 分 {span % 60} 秒" if span >= 60 else f"{span} 秒" if span else "不足 1 秒")
 
 
-def status():
+def status(*, batch=None):
     """只读状态；页面刷新、打开历史记录不能自行启动训练。"""
     info = dict(active="", trained_at=None, title=f"当前 {VERSION} · 基础权重定版于 {_time(BASE_DATE)}",
                 progress=_eligibility([], []), conflicts=0, state="idle", latest=None, note="")
@@ -229,8 +229,13 @@ def status():
         LOG.exception("回流模型或学习库读取失败")
         info.update(state="error", note=UNAVAILABLE + "已保留基础模型。")
     from . import center
-    if info["state"] != "error":
-        center.augment(info)
+    if info["state"] == "error":
+        info.update(central=center.enrolled(), detail=info["note"])
+        return info
+    center.augment(info, batch)
+    if info["central"] and not info.get("last_sync"):
+        info["detail"] = info["note"]
+        return info
     p = info["progress"]
     if info["state"] in ("queued", "running"):
         line = "关闭 BriefMe 后训练会继续。"
