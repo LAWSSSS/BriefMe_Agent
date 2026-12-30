@@ -18,6 +18,8 @@ def write_review(dest, root, temp, manifest, check):
             meta[field] = manifest[field]
     if manifest.get("interactive"):
         meta["offline_copy"] = True
+    from . import center
+    meta["central"] = center.enrolled()
     meta["reasons"] = REASONS
     with dest.open("w", encoding="utf-8") as out:
         out.write(head)

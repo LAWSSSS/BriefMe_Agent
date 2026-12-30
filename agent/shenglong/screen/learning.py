@@ -23,7 +23,7 @@ BASE_DATE = "2026-12-29T02:51:52+00:00"  # sl-v5 权重定版记录，不是安�
 MINIMUM, PER_CLASS, TRUCKS, DAYS, INCREMENT = 80, 20, 8, 2, 40
 JOB_ID = re.compile(r"[0-9a-f]{24}")
 UNAVAILABLE = "学习库暂不可用，请检查目录权限和剩余空间。"
-STATES = {"queued": "等待启动", "running": "后台训练中", "accepted": "已启用", "rejected": "未通过验证",
+STATES = {"published": "已同步中心模型", "queued": "等待启动", "running": "后台训练中", "accepted": "已启用", "rejected": "未通过验证",
           "failed": "训练失败", "interrupted": "训练中断", "stale": "标签已变更，未启用"}
 
 
@@ -62,7 +62,7 @@ def _read_head(db, key):
         return None
     if not isinstance(key, str) or not JOB_ID.fullmatch(key):
         raise ValueError("初筛模型编号无效。")
-    record = db.execute("SELECT weights, digest FROM runs WHERE id=? AND status='accepted'", (key,)).fetchone()
+    record = db.execute("SELECT weights, digest FROM runs WHERE id=? AND status IN ('accepted','published')", (key,)).fetchone()
     if not record:
         raise ValueError("找不到原批次的筛图模型，请在原电脑上应用复核意见。")
     model = json.loads(record["weights"])
@@ -144,6 +144,8 @@ def schedule(model_path=None, *, recover_only=False):
         task = db.execute("SELECT id, status, created FROM runs WHERE status IN ('running','queued')").fetchone()
         if recover_only and not task:
             return
+        if get(db, "dirty", False):
+            put(db, "dirty", False)
         rows = get(db, "samples", [])
         last = db.execute("SELECT snapshot FROM runs WHERE status IN ('accepted','rejected') "
                           "ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -226,6 +228,9 @@ def status():
     except Exception:
         LOG.exception("回流模型或学习库读取失败")
         info.update(state="error", note=UNAVAILABLE + "已保留基础模型。")
+    from . import center
+    if info["state"] != "error":
+        center.augment(info)
     p = info["progress"]
     if info["state"] in ("queued", "running"):
         line = "关闭 BriefMe 后训练会继续。"
@@ -246,7 +251,11 @@ def after_screen(model_path=None, *, folder=None, manifest=None):
     try:
         if manifest is not None:
             collect(folder, manifest)
-        schedule(model_path)
+        from . import center
+        if center.enrolled():
+            center.kick()
+        else:
+            schedule(model_path)
     except Exception:
         LOG.exception("回流登记或后台训练检查失败")
         return "回流登记或训练检查未完成。已保留本次文件，检查学习目录后可重新导出。"
@@ -255,6 +264,10 @@ def after_screen(model_path=None, *, folder=None, manifest=None):
 
 def resume():
     try:
-        schedule(recover_only=True)
+        from . import center
+        if center.enrolled():
+            center.kick()
+        else:
+            schedule(recover_only=True)
     except Exception:
         LOG.exception("无法检查上次盛隆筛图训练任务")

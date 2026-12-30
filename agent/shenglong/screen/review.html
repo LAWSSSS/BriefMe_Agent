@@ -260,7 +260,8 @@ let saved = "", dirty = false;
 window.addEventListener("beforeunload",e=>{if(busy || (dirty&&!drafted)){e.preventDefault();e.returnValue=""}});
 window.canCloseReview=()=>!busy&&(!dirty||drafted||confirm("当前浏览器无法保存草稿，关闭会丢失改选。仍要关闭吗？"));
 $("source").remove();
-const labels = {keep:meta.scan_only?"可入包":"入包",drop:"不入包",review:"待复核",all:"全部",changed:"已改选"};
+const central=!!(meta.central||meta.learning?.central);
+const labels = {keep:meta.scan_only?"可入包":"入包",drop:"不入包",review:"待复核",all:"全部",changed:central?"已标注":"已改选"};
 const choices = Object.fromEntries(items.filter(r=>r.manual).map(r=>[r.id,r.manual]));
 const signature=()=>JSON.stringify(Object.entries(choices).sort());
 saved=signature();
@@ -335,7 +336,7 @@ function showTraining(data){
  setText("learningBadge",badge||("有效样本 "+p.total+" 张"));
  $("learningBadge").classList.toggle("warn",["failed","error","interrupted"].includes(data.state));
  setText("learningTitle",data.title);
- const stats="有效样本 "+p.total+" 张 · 人工入包 "+p.keep+" · 人工不入包 "+p.drop+" · "+p.trucks+" 个车次 · "+p.days+" 天";
+ const stats=(data.central&&data.last_sync?"全员合计 · ":"本机 · ")+"有效样本 "+p.total+" 张 · 人工入包 "+p.keep+" · 人工不入包 "+p.drop+" · "+p.trucks+" 个车次 · "+p.days+" 天";
  setText("learningData",stats);
  setText("learningDetail",data.detail);
  const report=data.latest?.report;
@@ -346,7 +347,7 @@ function showTraining(data){
  }
  if($("exportLearning"))setText("exportLearning",data.title+"。"+data.detail);
  clearTimeout(trainingTimer);
- if(active)trainingTimer=setTimeout(refreshTraining,3000);
+ if(active||data.central)trainingTimer=setTimeout(refreshTraining,active?3000:12000);
 }
 async function refreshTraining(){
  if(!live)return;
@@ -361,6 +362,10 @@ async function refreshTraining(){
  }
 }
 $("refreshTraining").onclick=refreshTraining;
+if(central){
+ const p=make("p","","已接入共享审核中心。点击与原判相同的选项也算人工确认。按「还原」可撤销。导出后仅同步明确标注的图片和对应意见。");
+ $("learningInfo").prepend(p);
+}
 showTraining(meta.learning);
 setText("intro",meta.scan_only?"本次只筛选，没有生成 ZIP。可先检查待复核图，导出意见后再打包。":"分类包已生成。待复核和不入包的原图仍在原目录，改选后需重新打包。");
 const packs=meta.days.filter(d=>d.zip);
@@ -458,7 +463,7 @@ function editRows(rows,key,bulk=false){
  const changes=[];
  for(const r of rows){
   if(r.locked)continue;
-  const before=choices[r.id]||"",after=key===r.decision?"":key;
+  const before=choices[r.id]||"",after=(!central&&key===r.decision)?"":key;
   if(before!==after){
    changes.push([r.id,before]);
    setChoice(r.id,after);
@@ -590,7 +595,7 @@ function render(message=""){
   }
   else photo.append(make("span","","无预览"));
   const status=bucket(r);
-  photo.append(make("span","tag "+status,(choices[r.id]?"改选 · ":"")+labels[status]));
+  photo.append(make("span","tag "+status,(choices[r.id]?(choices[r.id]===r.decision?"已确认 · ":"改选 · "):"")+labels[status]));
   const desc=make("div","content","");
   const brief=make("small","short-info",r.day.slice(5)+" · 第 "+(r.number||"—")+" 车 / 图 "+(r.frame||"—"));
   brief.title=info(r)+" · "+why(r);
@@ -672,6 +677,7 @@ function confirmReview(){
  panel.append(make("b","","本次回流 · 人工改判 "+(removed+rescued)+" 张 · 待复核定稿 "+resolved+" 张"),
               make("p","","从入包中移除 "+removed+" 张，改为入包 "+rescued+" 张。未处理的图片不作训练标签。确认后自动判断是否需要训练。"));
  if(!keep)panel.append(make("p","warn","不生成空 ZIP。本次定稿将作为本批最新审核结果。"));
+ if(central)panel.append(make("p","","另有 "+(count("keep","keep")+count("drop","drop"))+" 张与初筛一致的人工确认。确认后将标注和对应原图同步至内网审核中心，断网时先存本机。"));
  body.append(panel);
  confirmButton.hidden=false;
  setText("cancelPublish","继续复核");
@@ -732,8 +738,8 @@ function showResult(result){
   const panel=make("div","feedback-box","");
   const note=make("p","",result.warning||"正在读取训练状态…");
   if(!result.warning)note.id="exportLearning";else note.classList.add("warn");
-  panel.append(make("b","","人工改判 "+(f.removed+f.rescued)+" 张 · 待复核定稿 "+f.resolved+" 张"));
-  if(f.removed+f.rescued+f.resolved){
+  panel.append(make("b","","人工改判 "+(f.removed+f.rescued)+" 张 · 待复核定稿 "+f.resolved+" 张"+(f.agreed?" · 确认原判 "+f.agreed+" 张":"")));
+  if(f.removed+f.rescued+f.resolved+(f.agreed||0)){
    panel.append(make("p","","原图已分组保存到上方目录的「审核回流」。移除 "+f.removed+" 张，补回 "+f.rescued+" 张。"));
    docs.append(link("feedback","回流明细 CSV"));
   }
