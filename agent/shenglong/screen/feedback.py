@@ -196,6 +196,10 @@ def _rebuild(db):
     atomic(storage() / "标签冲突.csv", _csv(conflicts))
 
 
+def source_key(manifest):
+    return manifest["batch"] + "/" + manifest.get("review_id", "")
+
+
 def collect(folder, manifest):
     """原图副本按内容寻址。历史目录移走后，学习库仍可独立重新提取图像特征。"""
     samples = list(records(manifest))
@@ -211,7 +215,7 @@ def collect(folder, manifest):
         dest = safe(directory / r["file"])
         if not dest.exists() or hashlib.sha256(dest.read_bytes()).hexdigest() != r["sha"]:
             atomic(dest, data)
-    source = manifest["batch"] + "/" + manifest.get("review_id", "")
+    source = source_key(manifest)
     with database(write=True) as db:
         old = db.execute("SELECT revision FROM reviews WHERE batch=?", (source,)).fetchone()
         if old and old[0] == manifest["revision"]:

@@ -133,7 +133,11 @@ class Approval:
         return {
             "revision": folder.name, "days": days, "keep": sum(day["keep"] for day in days),
             "directory": str(folder), "feedback": feedback.counts(rows),
+            "manual": {label: sum(row["manual"] == label for row in rows) for label in ("keep", "drop")},
         }
+
+    def training(self):
+        return learning.status(batch=(feedback.source_key(self.meta), self._current()))
 
     def page(self, *, upload_report=None):
         self._snapshot()
@@ -146,7 +150,7 @@ class Approval:
                 previous["upload"] = upload_report
             if sum(previous["feedback"].values()) and not (folder / feedback.FOLDER / feedback.INDEX).exists():
                 previous.pop("feedback")  # 兼容尚未补登记的历史导出
-        meta = dict(self.meta, live=True, reasons=REASONS, previous=previous, learning=learning.status())
+        meta = dict(self.meta, live=True, reasons=REASONS, previous=previous, learning=self.training())
         items = []
         for r in rows:
             item = {k: v for k, v in r.items() if k not in {"scores", "sha256"}}

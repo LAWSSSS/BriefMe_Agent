@@ -186,7 +186,13 @@ def _push(link, source):
     if receipt != expected:
         raise ValueError("中心回执不符")
     with database(write=True) as db:
-        db.execute("UPDATE outbox SET sent=? WHERE batch=? AND seq=?", (doc["seq"], source, doc["seq"]))
+        ack = db.execute("UPDATE outbox SET sent=? WHERE batch=? AND seq=?", (doc["seq"], source, doc["seq"]))
+        if ack.rowcount:
+            # 记录本机核验回执的时间。训练进度须等签收后再向中心读取。
+            put(db, "receipt/" + source, dict(
+                revision=doc["revision"], seq=doc["seq"], digest=expected["digest"][:12],
+                at=now(), generation=get(db, "remote_generation", 0),
+            ))
 
 
 def _compatible(state):
@@ -252,6 +258,7 @@ def _install(state):
             put(db, "active", key)
         put(db, "remote", {k: state[k] for k in ("latest", "progress", "conflicts")})
         put(db, "last_sync", now())
+        put(db, "remote_generation", get(db, "remote_generation", 0) + 1)
 
 
 def _ensure_base(link):
@@ -344,17 +351,43 @@ def kick():
             _WAKE.set()
 
 
-def augment(info):
-    if not enrolled():
+def _delivery(db, source, revision, has_queue):
+    row = db.execute("SELECT revision FROM reviews WHERE batch=?", (source,)).fetchone()
+    if not row:
+        return dict(delivery="empty")
+    if row["revision"] != revision:
+        return dict(delivery="unconfirmed")
+    entry = db.execute("SELECT seq,sent FROM outbox WHERE batch=?", (source,)).fetchone() if has_queue else None
+    if not entry or entry["sent"] < entry["seq"]:
+        return dict(delivery="pending")
+    receipt = get(db, "receipt/" + source)
+    if not receipt:  # 旧版也先校验回执再更新 sent，但没有保存核验时间和摘要。
+        return dict(delivery="received", fresh=bool(get(db, "remote_generation")))
+    if receipt["revision"] != revision or receipt["seq"] != entry["seq"]:
+        return dict(delivery="unconfirmed")
+    return dict(delivery="received", at=receipt["at"], digest=receipt["digest"],
+                fresh=get(db, "remote_generation", 0) > receipt["generation"])
+
+
+def augment(info, batch=None):
+    info["central"] = enrolled()
+    if batch:
+        info["review"] = dict(revision=batch[1], delivery="draft" if not batch[1] else "empty")
+    if not info["central"]:
+        info["note"] = "单机模式 · 未接入共享审核中心。人工意见保存在本机。" + info["note"]
         return
-    info["central"] = True
+    info.update(state="idle", latest=None, conflicts=0, note="共享审核中心 · 等待首次连接。")
     try:
         with database() as db:
             meta = get(db, "remote", {})
             error = get(db, "sync_error", "")
             stamp = get(db, "last_sync")
-            pending = db.execute("SELECT count(*) FROM outbox WHERE sent<seq").fetchone()[0]
+            has_queue = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'").fetchone()
+            sql = "SELECT count(*) FROM outbox WHERE sent<seq" if has_queue else "SELECT count(*) FROM reviews"
+            pending = db.execute(sql).fetchone()[0]
             info.update(pending=pending, last_sync=stamp, sync_error=error)
+            if batch and batch[1]:
+                info["review"].update(_delivery(db, *batch, has_queue))
             if meta:
                 job = meta["latest"]
                 info.update(meta, state=job["status"] if job else "idle")
@@ -367,5 +400,8 @@ def augment(info):
             if job:
                 tip += " 最近训练" + learning.STATES.get(job["status"], "") + "。" + job["note"]
             info["note"] = tip
+    except FileNotFoundError:
+        pass
     except Exception:
-        info["note"] = "审核中心等待初始化，暂用本地版本。"
+        info.update(state="error", note="无法读取本机同步记录，请检查学习库。")
+        info.pop("review", None)
