@@ -340,7 +340,7 @@ def _build_system_prompt() -> str:
         "以及按主料型的实例分割包和边缘分割包。"
         "自动上传杂质、料型实例和边缘包，分类包仅保留在本地。\n"
         "【镔鑫球机图像下载】工具（bxsteel_ 前缀）：\n"
-        "  - bxsteel_download_images （从镔鑫赛迪废钢系统按日、按车下载球机原图，并自动生成实例/边缘分割包）\n"
+        "  - bxsteel_download_images （按日、按车下载镔鑫球机原图，打包并自动上传金睛，不上传分类包）\n"
         "    支持单日、连续区间（A 到 B）和顿号多日；会在用户保存路径下自动创建「镔鑫球机原图」子目录存放。\n"
         "    登录凭证由系统弹窗自动管理，不要向用户索要账号密码，直接调用即可。\n"
         "    下载完不要自动打多标签包；等用户筛完图并明确要求打包镔鑫多标签时再调用 pack_bxsteel_multilabel。\n"
@@ -2390,6 +2390,7 @@ class SteelCoilAgent:
         dest = str(resolve_bxsteel_download_dir(dest or BX_DEFAULT_DL_DIR))
         try:
             result = download_binxin_images_by_date_range(
+                auto_upload=True,
                 start_date=start_date,
                 end_date=end_date,
                 output_dir=dest,
@@ -2419,16 +2420,13 @@ class SteelCoilAgent:
             "output_dir": result.get("output_dir") or dest,
             "zip_files": zips,
             "summary_text": (
-                "✅ 镔鑫球机照片已下载，并已自动生成分割训练包\n"
+                "镔鑫球机原图处理结果\n"
                 f"- 保存位置：{result.get('output_dir') or dest}（按日期 → 车次分文件夹）\n"
                 f"- 本次新下载 {result.get('success', 0)} 张，"
                 f"之前已有而跳过 {result.get('skipped_existing', 0)} 张，"
                 f"下载失败 {result.get('failed', 0)} 张{skip_note}\n"
                 f"- 训练包：\n{zip_text}\n\n"
-                "下一步：打开各车次文件夹，删掉模糊、错拍等不合格的照片，再按需要发送以下任一指令重新打包：\n"
-                "- 每天单独打包：`打包目录下全部已筛好的【镔鑫】多标签与分割包`\n"
-                f"- 只打包某天：`打包 {(result.get('dates') or [start_date])[0] or 'YYYY-MM-DD'} 的已筛【镔鑫】多标签与分割包`\n"
-                "- 所有日期合成一套包：`合并打包目录下全部已筛好的【镔鑫】多标签与分割包（日期合并、重废合并为单项）`"
+                f"金睛上传结果（不上传多标签分类包）\n{result.get('upload_summary') or '无上传记录'}"
             ),
         }
 

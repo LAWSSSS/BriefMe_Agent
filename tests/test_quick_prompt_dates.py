@@ -153,8 +153,8 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
         assert not route(weekly), route.__name__
 
     ballcam = prompts["镔鑫钢铁"]["球机图像下载"]
-    assert ballcam == {"下载球机原图": f"下载 {expected_end} 的【镔鑫】球机原图"}
-    assert f"下载 {expected_start} 到 {expected_end} 的【镔鑫】球机原图" in catalog["镔鑫钢铁"]["球机图像下载"]["下载球机原图"][1]
+    assert ballcam == {"下载球机原图并上传金睛": f"下载 {expected_end} 的【镔鑫】球机原图并上传金睛"}
+    assert f"下载 {expected_start} 到 {expected_end} 的【镔鑫】球机原图并上传金睛" in catalog["镔鑫钢铁"]["球机图像下载"]["下载球机原图并上传金睛"][1]
 
     yf_orig = prompts["永锋钢铁"]["检判原图下载与上传"]
     assert list(yf_orig) == ["下载检判原图并上传金睛"]
@@ -202,7 +202,7 @@ def test_all_quick_prompts_hit_exact_expected_route():
 
     # 镔鑫球机下载与三种打包严格区分（按天分别打包绝不误入合并打包）
     bx = prompts["镔鑫钢铁"]["球机图像下载"]
-    assert is_binxin_image_download(bx["下载球机原图"])
+    assert is_binxin_image_download(bx["下载球机原图并上传金睛"])
     for per_day in ("按天分别打包目录下全部已筛好的【镔鑫】多标签与分割包", "打包 2026-12-18 的已筛【镔鑫】多标签与分割包"):
         assert is_binxin_multilabel_pack(per_day)
         assert not is_binxin_merged_pack(per_day)
