@@ -1,5 +1,7 @@
 # 🏭 BriefMe · 多场景数据统计助手
 
+[业务架构与流程图](https://lawssss.github.io/BriefMe_Agent/) · [HTML 源文件](docs/index.html)
+
 ![BriefMe 界面预览](docs/images/briefme-ui.png)
 
 ## 📖 项目简介
