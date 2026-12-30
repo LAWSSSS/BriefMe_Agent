@@ -366,16 +366,28 @@ def pack_merged_from_disk(
 def pack_day_datasets(
     day_dir: Path,
     trucks: Iterable[dict],
+    *,
+    for_upload: bool = False,
 ) -> list[Path]:
-    """一天下完后：只打人工主料的实例+边缘包。多标签包等人工筛图后再打。"""
+    """按原有人工主料归类，金睛的重废入口共用一个等级合并包。"""
+    trucks = list(trucks)
     groups = _group_files_by_stem(trucks)
-    if not groups:
+    originals = []
+    if for_upload:
+        originals = [Path(p) for truck in trucks for p in truck["files"]
+                     if Path(p).is_file() and Path(p).stat().st_size > 0]
+        for grade in ("重废1", "重废2", "重废3"):
+            if grade in groups:
+                groups["重废"].extend(groups.pop(grade))
+    if not groups and not originals:
         return []
 
     datasets_dir = Path(day_dir) / "datasets"
     datasets_dir.mkdir(parents=True, exist_ok=True)
     _clean_stale_segmentation_zips(datasets_dir)
     created: list[Path] = []
+    if originals:
+        created.append(write_images_zip(datasets_dir / "废钢杂质数据集.zip", originals))
     for stem, files in groups.items():
         for suffix in (INSTANCE_SUFFIX, EDGE_SUFFIX):
             check_cancelled()

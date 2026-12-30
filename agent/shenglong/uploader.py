@@ -29,7 +29,11 @@ TARGETS = {
 
 
 def upload_day(paths: list[Path]):
-    selected = [p for p in paths if p.name in TARGETS]
+    yield from upload_fixed_targets(paths, TARGETS, "盛隆")
+
+
+def upload_fixed_targets(paths: list[Path], targets: dict[str, int], site: str):
+    selected = [p for p in paths if p.name in targets]
     if not selected:
         return
     try:
@@ -37,13 +41,13 @@ def upload_day(paths: list[Path]):
             if (client.cfg.base_url.rstrip("/") not in {
                 "http://pre-athena-mv.cisdigital.cn", "https://pre-athena-mv.cisdigital.cn"
             } or str(client.cfg.namespace) != "1"):
-                yield False, "金睛地址或命名空间与盛隆配置不符，未上传。"
+                yield False, f"金睛地址或命名空间与{site}配置不符，未上传。"
                 return
             client.login()
             pending = _reconcile_pending(client, selected[0].parent)
             for path in selected:
                 check_cancelled()
-                target = TARGETS[path.name]
+                target = targets[path.name]
                 label = f"{path.stem} → {target}"
                 if path.name in pending:
                     yield False, f"{label}：上次任务待确认，本次未重复提交"

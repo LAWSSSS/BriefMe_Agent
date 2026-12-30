@@ -1782,9 +1782,12 @@ def _quick_prompt_catalog(
                 ),
             },
             "球机图像下载": {
-                "下载球机原图": (
-                    f"下载 {yesterday} 的【镔鑫】球机原图",
-                    download_hint("【镔鑫】球机原图", "按天、按车保存原图，自动生成实例分割和边缘分割包。"),
+                "下载球机原图并上传金睛": (
+                    f"下载 {yesterday} 的【镔鑫】球机原图并上传金睛",
+                    f"默认昨天（{yesterday}）。改日期或删掉日期发送，按提示填写。\n"
+                    f"选几天：{complete_week_start}、{yesterday}。\n"
+                    f"连续多天：下载 {complete_week_start} 到 {complete_week_end} 的【镔鑫】球机原图并上传金睛。\n"
+                    "按天上传金睛：杂质收全部球机原图，实例和边缘按主料分包。分类包不传。",
                 ),
             },
             "用友检判统计": {
@@ -8033,9 +8036,9 @@ def build_ui() -> gr.Blocks:
                 if site == "binxin":
                     no_date_msg = (
                         "请写明要下载的日期，支持以下写法：\n"
-                        "- 单日：`下载 2026-12-01 的【镔鑫】球机原图`\n"
-                        "- 区间：`下载 2026-12-01 到 2026-12-07 的【镔鑫】球机原图`\n"
-                        "- 多日：`下载 2026-12-01、2026-12-03 的【镔鑫】球机原图`（只下所列日期）"
+                        "- 单日：`下载 2026-12-01 的【镔鑫】球机原图并上传金睛`\n"
+                        "- 区间：`下载 2026-12-01 到 2026-12-07 的【镔鑫】球机原图并上传金睛`\n"
+                        "- 多日：`下载 2026-12-01、2026-12-03 的【镔鑫】球机原图并上传金睛`（只下所列日期）"
                     )
                 else:
                     no_date_msg = (
@@ -8089,7 +8092,7 @@ def build_ui() -> gr.Blocks:
                 start_text = (
                     f"📥 正在下载【镔鑫】球机原图（{date_label}）\n"
                     f"保存目录：{dest}\n"
-                    "图片边下边存，如中途中断，重跑会自动跳过已有文件。"
+                    "本次全部原图进入杂质包，按主料生成实例和边缘包，按天上传金睛。分类包不上传。"
                 )
             else:
                 start_text = (
@@ -8119,7 +8122,7 @@ def build_ui() -> gr.Blocks:
 
             try:
                 for event in _iter_in_thread(
-                    lambda: iter_fn(output_dir=dest, dates=dates, **({"auto_upload": True} if site in ("shenglong", "yongfeng") else {})),
+                    lambda: iter_fn(output_dir=dest, dates=dates, auto_upload=True),
                     cancel_event=cancel_event,
                 ):
                     if event is None:
@@ -8140,7 +8143,7 @@ def build_ui() -> gr.Blocks:
                         continue
                     if event.get("type") == "done":
                         result = event.get("result") or {}
-                        if site == "yongfeng" and (result.get("failed") or result.get("upload_failed")):
+                        if site in ("yongfeng", "binxin") and (result.get("failed") or result.get("upload_failed")):
                             session["_run_failed"] = True
                         zips = result.get("zip_files") or []
                         zip_text = "\n".join(f"- {p}" for p in zips) if zips else "- 无"
@@ -8152,17 +8155,16 @@ def build_ui() -> gr.Blocks:
                             if result.get("skipped_no_images"):
                                 skip_parts.append(f"无原图 {result['skipped_no_images']} 车")
                             skip_note = f"（已跳过：{'、'.join(skip_parts)}）" if skip_parts else ""
+                            title = ("⚠️ 下载或上传有未完成项" if result.get("failed") or result.get("upload_failed")
+                                     else "镔鑫球机原图处理完成")
                             done_block = (
-                                "✅ 下载与初步分割打包完成\n"
+                                f"{title}\n"
                                 f"- 图片统计：新下载 {result.get('success', 0)} 张，"
                                 f"跳过已有 {result.get('skipped_existing', 0)} 张，"
                                 f"失败 {result.get('failed', 0)} 张{skip_note}\n"
                                 f"- 保存目录：{result.get('output_dir') or dest}\n"
-                                f"- 自动生成的分割包：\n{zip_text}\n\n"
-                                "下一步：先打开车次文件夹删掉不合格图片，再按需选择打包方式（会生成多标签包，并按剩余图片同步重打分割包）：\n"
-                                "- 全部日期（按天分别打包）：`打包目录下全部已筛好的【镔鑫】多标签与分割包`\n"
-                                f"- 指定日期：`打包 {dates[0]} 的已筛【镔鑫】多标签与分割包`\n"
-                                "- 合并打包（日期合并、重废合并为单项）：`合并打包目录下全部已筛好的【镔鑫】多标签与分割包（日期合并、重废合并为单项）`"
+                                f"- 本地数据包：\n{zip_text}\n\n"
+                                f"**金睛上传结果**（不上传多标签分类包）\n\n{result.get('upload_summary') or '无上传记录'}"
                             )
                         else:
                             if site == "yongfeng":
@@ -8690,7 +8692,7 @@ def build_ui() -> gr.Blocks:
                     "role": "assistant",
                     "content": (
                         "这句话里同时提到了多家钢厂，请分开发送：\n"
-                        "- 镔鑫：`下载 2026-12-01 的【镔鑫】球机原图`\n"
+                        "- 镔鑫：`下载 2026-12-01 的【镔鑫】球机原图并上传金睛`\n"
                         "- 盛隆：`下载 2026-08-01 的【盛隆】检判原图`\n"
                         "- 永锋：`下载 2026-09-01 的【永锋】检判原图`"
                     ),
@@ -8811,7 +8813,7 @@ def build_ui() -> gr.Blocks:
                     session["pending_binxin_dates"] = True
                     history = _normalize_chat_history(history)
                     history.append({"role": "assistant", "content": (
-                        "请直接回复要下载的【镔鑫】球机原图日期：\n\n"
+                        "请回复【镔鑫】球机原图日期，下载后按天自动上传金睛：\n\n"
                         "- 单日：`2026-12-18`\n"
                         "- 连续日期：`2026-12-18 至 2026-12-20`\n"
                         "- 指定多日：`2026-12-18、2026-12-20`\n"

@@ -391,6 +391,7 @@ def iter_download_images(
     page_size: int = 50,
     cache_dir: Optional[str | Path] = None,
     client: Optional[ApiClient] = None,
+    auto_upload: bool = False,
 ) -> Iterator[dict]:
     """边下边产出进度事件；最后一条 type=done，含汇总结果。"""
     day_list = parse_requested_dates(
@@ -424,6 +425,8 @@ def iter_download_images(
 
     day_results: list[DayDownloadResult] = []
     zip_paths: list[str] = []
+    upload_lines = []
+    upload_failed = False
 
     if owns_client:
         assert bx_settings is not None
@@ -535,17 +538,28 @@ def iter_download_images(
                 yield {"type": "progress", "message": msg}
 
             check_cancelled()
-            zips = pack_day_datasets(output_root / cur, pack_trucks) if pack_trucks else []
+            zips = pack_day_datasets(output_root / cur, pack_trucks, for_upload=auto_upload) if pack_trucks else []
             day.zip_files = [str(p) for p in zips]
             zip_paths.extend(day.zip_files)
             if zips:
-                pack_msg = f"{cur}：已自动打包 {len(zips)} 个分割包（" + "、".join(
+                pack_msg = f"{cur}：已自动打包 {len(zips)} 个数据包（" + "、".join(
                     Path(p).name for p in zips
                 ) + "）"
             else:
                 pack_msg = f"{cur}：没有可打包的车次，未生成压缩包"
             writer.event(pack_msg, current_date=cur)
             yield {"type": "day_packed", "message": pack_msg, "zips": day.zip_files}
+
+            if auto_upload:
+                from .uploader import upload_day
+                if not zips:
+                    upload_lines.append(f"- {cur}：无可上传图片")
+                else:
+                    yield {"type": "progress", "message": f"{cur}：正在核对并上传金睛"}
+                    for ok, status in upload_day(zips):
+                        upload_failed |= not ok
+                        upload_lines.append(f"- {cur} {status}")
+                        yield {"type": "progress", "message": f"{cur} {status}"}
 
             day_results.append(day)
     except TaskCancelled:
@@ -568,8 +582,10 @@ def iter_download_images(
         "skipped_no_images": sum(d.skipped_no_images for d in day_results),
         "zip_files": zip_paths,
         "dates": day_list,
+        "upload_failed": upload_failed,
+        "upload_summary": "\n".join(upload_lines),
     }
-    writer.finish(summary["failed"] == 0)
+    writer.finish(summary["failed"] == 0 and not upload_failed)
     yield {
         "type": "done",
         "message": (
@@ -593,6 +609,7 @@ def download_images_by_date_range(
     page_size: int = 50,
     cache_dir: Optional[str | Path] = None,
     client: Optional[ApiClient] = None,
+    auto_upload: bool = False,
 ) -> dict:
     """兼容旧入口：跑完整条迭代，返回最终汇总。"""
     if output_dir is None:
@@ -610,6 +627,7 @@ def download_images_by_date_range(
         page_size=page_size,
         cache_dir=cache_dir,
         client=client,
+        auto_upload=auto_upload,
     ):
         if event.get("type") == "done":
             final = event.get("result") or {}
