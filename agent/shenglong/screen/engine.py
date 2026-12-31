@@ -76,6 +76,11 @@ def choose(s: Scores, station: str) -> tuple[str, str]:
     """仅排除证据一致的废图。分歧、未校准或临界帧默认留给复核。"""
     if station not in STATIONS:
         return "review", "station"
+    return choose_base(s, station)
+
+
+def choose_base(s: Scores, station: str = "") -> tuple[str, str]:
+    """共用画面判断。永锋不套用盛隆 36、53 的机位特例。"""
     if s.inspection_view < .18:
         return ("review", "view") if s.clear >= .65 else ("drop", "yard")
     # 平整钢板、暗部有时也缺少纹理。除极度模糊外，结合模型判断。

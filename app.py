@@ -99,7 +99,7 @@ from agent.image_download_route import (
     is_dual_plant_image_or_pack_request,
     is_shenglong_image_download,
     is_shenglong_multilabel_pack,
-    mentions_shenglong_screen,
+    mentions_shenglong_screen, mentions_image_screen, screen_project,
     is_yongfeng_dataset_upload,
     is_yongfeng_image_download,
     is_yongfeng_multilabel_pack,
@@ -875,7 +875,7 @@ def _status_label(status: str) -> str:
 
 def _output_status(run: Dict) -> str:
     if review_url(run):
-        reviewed = [a for a in run["artifacts"] if a.get("source_tool") == "export_shenglong_review"]
+        reviewed = [a for a in run["artifacts"] if a.get("source_tool") in ("export_shenglong_review", "export_yongfeng_review", "export_binxin_review")]
         if reviewed:
             packages = [a for a in reviewed if a.get("kind") == "zip"]
             if not packages:
@@ -920,14 +920,15 @@ def _image_summary_html(run: Optional[Dict]) -> str:
     images = image_items(run, limit=20)
     packages = artifact_files_by_kind(run, {"zip"}, include_missing=True)
     if review_url(run):
-        exported = sum(a.get("kind") == "zip" and a.get("source_tool") == "export_shenglong_review"
+        site = screen_project(run.get("command", ""))
+        exported = sum(a.get("kind") == "zip" and a.get("source_tool") in ("export_shenglong_review", "export_yongfeng_review", "export_binxin_review")
                        for a in run["artifacts"])
         empty = "已保存审核结果，无入包图" if _output_status(run) == "已保存审核结果" else "初筛已完成，人工确认后生成分类包"
         parts = [f"{exported} 个分类包" if exported else empty]
         if len(packages) > exported:
             parts.append(f"{len(packages) - exported} 个分割包")
         return (
-            '<div class="output-summary"><div class="output-summary-main"><strong>盛隆钢铁</strong>'
+            f'<div class="output-summary"><div class="output-summary-main"><strong>{site}</strong>'
             f"<span>{' · '.join(parts)}</span></div></div>"
         )
     if not images and not packages:
@@ -1019,7 +1020,7 @@ def _history_runs(session: Optional[Dict]) -> List[Dict]:
             disk_item = disk_by_id.get(run_id)
             # 复核页可以在对话完成后另存分类包，此时磁盘记录比 Gradio 的会话快照新。
             if (disk_item and run.get("status") == "success" and review_url(disk_item)
-                    and any(a.get("source_tool") == "export_shenglong_review"
+                    and any(a.get("source_tool") in ("export_shenglong_review", "export_yongfeng_review", "export_binxin_review")
                             for a in disk_item.get("artifacts", []))):
                 run = disk_item
             if (
@@ -1367,7 +1368,7 @@ def _download_history_html(session: Optional[Dict]) -> str:
 
 def _scan_task_outputs(run) -> None:
     # 筛图已按批次精确登记产物。遍历原图根目录会混入旧包、其他任务和临时缩略图。
-    if not mentions_shenglong_screen(run.command):
+    if not mentions_image_screen(run.command):
         for directory in run.output_dirs:
             scan_new_artifacts(run, directory)
 
@@ -1375,7 +1376,7 @@ def _scan_task_outputs(run) -> None:
 def _download_progress_text(run: Optional[Dict]) -> str:
     if not isinstance(run, dict):
         return "等待运行状态更新"
-    directories = [] if mentions_shenglong_screen(run.get("command", "")) else run.get("output_dirs")
+    directories = [] if mentions_image_screen(run.get("command", "")) else run.get("output_dirs")
     for raw_dir in directories or []:
         progress_path = Path(raw_dir) / "download_progress.json"
         try:
@@ -1470,13 +1471,13 @@ def _artifact_history_html(
         selection_token = _register_file_selection_target(str(path.resolve()))
         direct = review_url(run, path)
         download_url = direct or _gradio_download_url(path)
-        is_review = path.name == "复核.html" and run and mentions_shenglong_screen(run.get("command", ""))
+        is_review = path.name == "复核.html" and run and mentions_image_screen(run.get("command", ""))
         link_attrs = 'target="_blank" rel="noopener noreferrer"' if is_review else "download"
         if direct:
             link_attrs += " data-open-review"
         link_label = "打开复核页" if is_review else "下载文件"
         record = next((a for a in (run or {}).get("artifacts", []) if a.get("path") == raw_path), {})
-        if record.get("source_tool") == "export_shenglong_review":
+        if record.get("source_tool") in ("export_shenglong_review", "export_yongfeng_review", "export_binxin_review"):
             info = record.get("metadata", {})
             if info.get("date"):
                 download_url = f"{review_url(run)}/files/{info['review']}/{info['date']}"
@@ -1532,7 +1533,7 @@ def _output_view(
     session: Optional[Dict],
 ) -> Tuple[str, str, str, List[Tuple[str, str]], str, str, str]:
     run = _active_run(session)
-    screening = bool(run and mentions_shenglong_screen(run.get("command", "")))
+    screening = bool(run and mentions_image_screen(run.get("command", "")))
     product_files = (
         artifact_files_by_kind(run, {"xlsx", "pptx", "txt", "html", "csv", "json"}, include_missing=True)
         if run
@@ -1699,7 +1700,7 @@ def _image_date_reply(message: str, session: dict) -> str:
     shenglong = session.pop("pending_shenglong_dates", False)
     if not session.pop("pending_binxin_dates", False) and not shenglong and not yongfeng:
         return message
-    command = "下载【盛隆】检判原图" if shenglong else "下载【镔鑫】球机原图"
+    command = "下载【盛隆】检判原图" if shenglong else "下载【镔鑫】检判原图"
     if yongfeng:
         command = "下载【永锋】检判原图并上传金睛"
     text = message.strip().rstrip("。")
@@ -1732,9 +1733,9 @@ def _quick_prompt_catalog(
     help_commands: Dict[str, Tuple[str, str]] = {
         "全部功能与典型用法": (
             "请列出你支持的所有功能和典型用法示例。"
-            "分【烧结矿颗粒度 @ 永锋】【检判原图下载与上传 @ 永锋】【K305视频采集 @ 永锋】"
-            "【废钢检判 @ 镔鑫】【球机图像下载 @ 镔鑫】【用友检判统计 @ 镔鑫】"
-            "【检判原图下载 @ 盛隆】【废钢检判 @ 盛隆】回答。",
+            "分【烧结矿颗粒度 @ 永锋】【废钢检判原图采集 @ 永锋】【K305视频采集 @ 永锋】"
+            "【废钢检判 @ 镔鑫】【废钢检判原图采集 @ 镔鑫】【用友检判统计 @ 镔鑫】"
+            "【废钢检判原图采集 @ 盛隆】【废钢检判 @ 盛隆】回答。",
             "列出这个助手能做的所有事情，并给出每项的示例指令。",
         ),
     }
@@ -1754,13 +1755,18 @@ def _quick_prompt_catalog(
                     "在对话内查看最近一次同步记录与备份状态，并按需展开续传、恢复或生成 TSV 兜底操作。",
                 ),
             },
-            "检判原图下载与上传": {
+            "废钢检判原图采集": {
                 "下载检判原图并上传金睛": (
                     f"下载 {yesterday} 的【永锋】检判原图并上传金睛",
                     f"默认昨天（{yesterday}）。改日期或删掉日期后发送。\n"
                     f"连续多天：{complete_week_start} 到 {yesterday}\n"
                     f"指定几天：{complete_week_start}、{yesterday}\n"
-                    "自动上传杂质、料型实例和边缘包，分类包仅存本地。",
+                    "自动上传杂质、料型实例和边缘包。分类图请在第 2 步复核。",
+                ),
+                REVIEW_COMMAND: (
+                    "初筛保存目录下全部日期的【永锋】检判原图并打开人工复核页",
+                    "第 2 步 · 保持永锋原图目录不变，可将全部日期改成单日或区间。"
+                    "复核后按天导出，确认后统一上传金睛 28434。",
                 ),
             },
             "块矿返矿粉采集": {
@@ -1781,13 +1787,18 @@ def _quick_prompt_catalog(
                     "删掉「并上传」即可仅生成本地文件。",
                 ),
             },
-            "球机图像下载": {
-                "下载球机原图并上传金睛": (
-                    f"下载 {yesterday} 的【镔鑫】球机原图并上传金睛",
+            "废钢检判原图采集": {
+                "下载检判原图并上传金睛": (
+                    f"下载 {yesterday} 的【镔鑫】检判原图并上传金睛",
                     f"默认昨天（{yesterday}）。改日期或删掉日期发送，按提示填写。\n"
                     f"选几天：{complete_week_start}、{yesterday}。\n"
-                    f"连续多天：下载 {complete_week_start} 到 {complete_week_end} 的【镔鑫】球机原图并上传金睛。\n"
-                    "按天上传金睛：杂质收全部球机原图，实例和边缘按主料分包。分类包不传。",
+                    f"连续多天：下载 {complete_week_start} 到 {complete_week_end} 的【镔鑫】检判原图并上传金睛。\n"
+                    "按天上传金睛：杂质收全部检判原图，实例和边缘按主料分包。分类包不传。",
+                ),
+                REVIEW_COMMAND: (
+                    "初筛保存目录下全部日期的【镔鑫】检判原图并打开人工复核页",
+                    "第 2 步 · 自动读取镔鑫球机原图。全部日期可改为单日、区间或用顿号分隔的日期。"
+                    "人工复核后按天导出多标签分类包，确认后上传金睛 27053。",
                 ),
             },
             "用友检判统计": {
@@ -1799,7 +1810,7 @@ def _quick_prompt_catalog(
             "支持哪些指令": dict(help_commands),
         },
         "盛隆钢铁": {
-            "检判原图下载": {
+            "废钢检判原图采集": {
                 "下载检判原图并上传金睛": (
                     f"下载 {yesterday} 的【盛隆】检判原图",
                     "第 1 步 · 按日期下载检判原图，按天上传杂质、实例分割和边缘标注数据。分类图留到第 2 步复核。\n"
@@ -5782,11 +5793,11 @@ CHAT_KEYBOARD_JS = r"""
         if (!reviewPath.test(path) || document.getElementById("briefme-review-popup")) return;
         const popup = document.createElement("dialog");
         popup.id = "briefme-review-popup";
-        popup.setAttribute("aria-label", "盛隆原图人工复核");
+        popup.setAttribute("aria-label", "废钢原图人工复核");
         popup.innerHTML = '<div class="review-top"><b>分类包复核</b>'
             + '<a target="_blank" rel="noopener noreferrer">新标签页打开 ↗</a>'
             + '<button type="button">返回 BriefMe　×</button></div>'
-            + '<iframe title="盛隆原图人工复核" referrerpolicy="no-referrer"></iframe>';
+            + '<iframe title="废钢原图人工复核" referrerpolicy="no-referrer"></iframe>';
         const frame = popup.querySelector("iframe");
         const separate = popup.querySelector("a");
         frame.src = path;
@@ -8011,7 +8022,7 @@ def build_ui() -> gr.Blocks:
                 site_name = "镔鑫"
                 source = "赛迪废钢系统"
                 example = "镔鑫球机图"
-                kind = "球机原图"
+                kind = "检判原图"
                 dest = str(resolve_bxsteel_download_dir(dest or DOWNLOADS_ROOT))
             else:
                 dates = parse_shenglong_dates(message)
@@ -8036,9 +8047,9 @@ def build_ui() -> gr.Blocks:
                 if site == "binxin":
                     no_date_msg = (
                         "请写明要下载的日期，支持以下写法：\n"
-                        "- 单日：`下载 2026-12-01 的【镔鑫】球机原图并上传金睛`\n"
-                        "- 区间：`下载 2026-12-01 到 2026-12-07 的【镔鑫】球机原图并上传金睛`\n"
-                        "- 多日：`下载 2026-12-01、2026-12-03 的【镔鑫】球机原图并上传金睛`（只下所列日期）"
+                        "- 单日：`下载 2026-12-01 的【镔鑫】检判原图并上传金睛`\n"
+                        "- 区间：`下载 2026-12-01 到 2026-12-07 的【镔鑫】检判原图并上传金睛`\n"
+                        "- 多日：`下载 2026-12-01、2026-12-03 的【镔鑫】检判原图并上传金睛`（只下所列日期）"
                     )
                 else:
                     no_date_msg = (
@@ -8090,7 +8101,7 @@ def build_ui() -> gr.Blocks:
                 note = "下载完成后自动上传杂质、料型实例和边缘包到金睛，分类包仅存本地。\n"
             if site == "binxin":
                 start_text = (
-                    f"📥 正在下载【镔鑫】球机原图（{date_label}）\n"
+                    f"📥 正在下载【镔鑫】检判原图（{date_label}）\n"
                     f"保存目录：{dest}\n"
                     "本次全部原图进入杂质包，按主料生成实例和边缘包，按天上传金睛。分类包不上传。"
                 )
@@ -8156,7 +8167,7 @@ def build_ui() -> gr.Blocks:
                                 skip_parts.append(f"无原图 {result['skipped_no_images']} 车")
                             skip_note = f"（已跳过：{'、'.join(skip_parts)}）" if skip_parts else ""
                             title = ("⚠️ 下载或上传有未完成项" if result.get("failed") or result.get("upload_failed")
-                                     else "镔鑫球机原图处理完成")
+                                     else "镔鑫检判原图处理完成")
                             done_block = (
                                 f"{title}\n"
                                 f"- 图片统计：新下载 {result.get('success', 0)} 张，"
@@ -8168,7 +8179,7 @@ def build_ui() -> gr.Blocks:
                             )
                         else:
                             if site == "yongfeng":
-                                pack_note = "分类包仅存本地。\n" + result.get("upload_summary", "")
+                                pack_note = "分类包仅存本地。下一步可选「本地初筛、复核并上传分类图」，人工确认后上传金睛 28434。\n" + result.get("upload_summary", "")
                                 pack_label = "本地数据集"
                             else:
                                 pack_note = shenglong_next_step(result)
@@ -8676,6 +8687,7 @@ def build_ui() -> gr.Blocks:
                 return
 
             agent._default_shenglong_output_dir = (save_dir or "").strip()
+            agent._default_binxin_output_dir = (save_dir or "").strip()
             agent._default_yongfeng_output_dir = (save_dir or "").strip()
             pending_k305 = ""
             if isinstance(session, dict):
@@ -8692,17 +8704,17 @@ def build_ui() -> gr.Blocks:
                     "role": "assistant",
                     "content": (
                         "这句话里同时提到了多家钢厂，请分开发送：\n"
-                        "- 镔鑫：`下载 2026-12-01 的【镔鑫】球机原图并上传金睛`\n"
+                        "- 镔鑫：`下载 2026-12-01 的【镔鑫】检判原图并上传金睛`\n"
                         "- 盛隆：`下载 2026-08-01 的【盛隆】检判原图`\n"
                         "- 永锋：`下载 2026-09-01 的【永锋】检判原图`"
                     ),
                 })
                 yield history, session, xlsx, pptx, imgs, None
-            elif mentions_shenglong_screen(user_message):
+            elif mentions_image_screen(user_message):
                 if not (save_dir or "").strip():
                     # 用户清空路径后，避免沿用之前会话的目录。
                     history = _normalize_chat_history(history)
-                    history.append({"role": "assistant", "content": "请先在左侧选择盛隆原图保存目录。"})
+                    history.append({"role": "assistant", "content": "请先在左侧选择对应钢厂的原图保存目录。"})
                     yield history, session, None, None, [], None
                     return
                 yield from normal_handler(
@@ -8813,7 +8825,7 @@ def build_ui() -> gr.Blocks:
                     session["pending_binxin_dates"] = True
                     history = _normalize_chat_history(history)
                     history.append({"role": "assistant", "content": (
-                        "请回复【镔鑫】球机原图日期，下载后按天自动上传金睛：\n\n"
+                        "请回复【镔鑫】检判原图日期，下载后按天自动上传金睛：\n\n"
                         "- 单日：`2026-12-18`\n"
                         "- 连续日期：`2026-12-18 至 2026-12-20`\n"
                         "- 指定多日：`2026-12-18、2026-12-20`\n"
@@ -8884,7 +8896,7 @@ def build_ui() -> gr.Blocks:
                     if last_item.get("role") != "user" and (
                         is_yongfeng_dataset_upload(user_message)
                         or is_yongfeng_image_download(user_message)
-                        or mentions_shenglong_screen(user_message)
+                        or mentions_image_screen(user_message)
                     ):
                         return
 
@@ -8912,12 +8924,12 @@ def build_ui() -> gr.Blocks:
                 sum(1 for item in normalized_hist if item.get("role") == "user") - 1,
             )
             task_title = user_message or str(active_command or "")
-            screening = mentions_shenglong_screen(task_title) and not is_dual_plant_image_or_pack_request(task_title)
+            screening = mentions_image_screen(task_title) and not is_dual_plant_image_or_pack_request(task_title)
             run = new_run(
-                "盛隆钢铁" if screening else str(active_project or ""),
-                "检判原图下载" if screening else str(active_business or ""),
+                screen_project(task_title) if screening else str(active_project or ""),
+                "废钢检判原图采集" if screening else str(active_business or ""),
                 task_title,
-                None if mentions_shenglong_screen(task_title) else save_dir,
+                None if mentions_image_screen(task_title) else save_dir,
             )
             if upload_state is not None:
                 upload_bar.begin(upload_state, run.run_id)

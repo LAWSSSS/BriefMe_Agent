@@ -42,7 +42,7 @@ from agent.credentials import (
     credential_store,
     get_spec,
 )
-from agent.image_download_route import mentions_shenglong_screen
+from agent.image_download_route import mentions_shenglong_screen, mentions_image_screen
 from agent.intent_policy import (
     action_guard,
     requested_binxin_scrap_upload,
@@ -588,9 +588,10 @@ class SteelCoilAgent:
                 request = replace(request, dates=list(saved_dates))
         except ValueError as exc:
             return str(exc), session
-        dest = self._tool_output_dir(output_dir, "shenglong")
+        from agent.shenglong.review_upload import TARGETS
+        dest = self._tool_output_dir(output_dir, request.site)
         if not dest:
-            return "请先在左侧选择盛隆原图保存路径，再发送筛图指令。", session
+            return "请先在左侧选择原图保存路径，再发送筛图指令。", session
 
         def ask_login(errors=None):
             return self._set_pending_auth(
@@ -619,9 +620,9 @@ class SteelCoilAgent:
             return ask_login({exc.system_id: exc.detail})
         except Exception as exc:
             session["_run_failed"] = True
-            return f"盛隆筛图未完成，已停止生成新分类包。{exc}", session
+            return f"原图筛选未完成，已停止生成新分类包。{exc}", session
 
-        tool = "screen_shenglong_images"
+        tool = f"screen_{request.site}_images"
         register_artifacts_from_result(run, tool, result)
         if result.get("review_path"):
             # 本地筛图单独登记，避免把原图目录下旧任务的下载日志算到本次。
@@ -642,7 +643,7 @@ class SteelCoilAgent:
         if request.interactive:
             emit("模型初筛完成，等待人工复核。")
             return summary + (
-                "\n\n在弹出的复核页改选后点「核对分类图」，确认各日期的入包数量。可直接打包并上传金睛 26999，也可只导出 ZIP。"
+                f"\n\n在弹出的复核页改选后点「核对分类图」，确认各日期的入包数量。可直接打包并上传金睛 {TARGETS[request.site]}，也可只导出 ZIP。"
                 "关闭后可在输出中心的「文档」或「日志」中重新打开。"
             ), session
         emit("筛图结果已生成。可在输出中心的「文档」中打开复核页。")
@@ -668,7 +669,7 @@ class SteelCoilAgent:
             return "该业务已停用。永锋目前支持烧结矿颗粒度、检判原图下载与上传、K305 视频采集。", session
         report_followup = session.pop("pending_shenglong_report_dates", False)
         sinter_followup = session.pop("pending_sinter_dates", False)
-        if mentions_shenglong_screen(user_message):
+        if mentions_image_screen(user_message):
             return self._handle_shenglong_screen(user_message, session, on_status)
         if "盛隆" in user_message and any(key in user_message for key in ("主表", "多周期", "废钢检判情况", "废钢日报")):
             return "该指令已停用。可发送「导出昨天的【盛隆】废钢检判报表」。", session

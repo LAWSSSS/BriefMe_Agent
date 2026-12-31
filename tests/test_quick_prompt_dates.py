@@ -152,12 +152,13 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
                   is_yongfeng_image_download, is_yongfeng_multilabel_pack):
         assert not route(weekly), route.__name__
 
-    ballcam = prompts["镔鑫钢铁"]["球机图像下载"]
-    assert ballcam == {"下载球机原图并上传金睛": f"下载 {expected_end} 的【镔鑫】球机原图并上传金睛"}
-    assert f"下载 {expected_start} 到 {expected_end} 的【镔鑫】球机原图并上传金睛" in catalog["镔鑫钢铁"]["球机图像下载"]["下载球机原图并上传金睛"][1]
+    ballcam = prompts["镔鑫钢铁"]["废钢检判原图采集"]
+    assert list(ballcam) == ["下载检判原图并上传金睛", "本地初筛、复核并上传分类图"]
+    assert ballcam["下载检判原图并上传金睛"] == f"下载 {expected_end} 的【镔鑫】检判原图并上传金睛"
+    assert f"下载 {expected_start} 到 {expected_end} 的【镔鑫】检判原图并上传金睛" in catalog["镔鑫钢铁"]["废钢检判原图采集"]["下载检判原图并上传金睛"][1]
 
-    yf_orig = prompts["永锋钢铁"]["检判原图下载与上传"]
-    assert list(yf_orig) == ["下载检判原图并上传金睛"]
+    yf_orig = prompts["永锋钢铁"]["废钢检判原图采集"]
+    assert list(yf_orig) == ["下载检判原图并上传金睛", "本地初筛、复核并上传分类图"]
     assert yf_orig["下载检判原图并上传金睛"] == f"下载 {expected_end} 的【永锋】检判原图并上传金睛"
     assert "上传数据集到金睛平台" not in yf_orig
 
@@ -176,7 +177,7 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
     assert not is_yongfeng_image_download(yongfeng.replace("烧结矿", "永锋烧结矿"))
 
     # 盛隆原图与单周期报表
-    sl_orig = prompts["盛隆钢铁"]["检判原图下载"]
+    sl_orig = prompts["盛隆钢铁"]["废钢检判原图采集"]
     assert list(sl_orig.keys()) == [
         "下载检判原图并上传金睛",
         "本地初筛、复核并上传分类图",
@@ -193,16 +194,16 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
 def test_all_quick_prompts_hit_exact_expected_route():
     prompts = _quick_prompts(date(2026, 11, 13))
 
-    # 永锋检判原图下载与上传
-    yf_orig = prompts["永锋钢铁"]["检判原图下载与上传"]
+    # 永锋废钢检判原图采集
+    yf_orig = prompts["永锋钢铁"]["废钢检判原图采集"]
     assert is_yongfeng_image_download(yf_orig["下载检判原图并上传金睛"])
     assert not is_yongfeng_dataset_upload(yf_orig["下载检判原图并上传金睛"])
     assert is_yongfeng_dataset_upload("上传 2026-12-28 的【永锋】数据集")
     assert not is_yongfeng_image_download("上传 2026-12-28 的【永锋】数据集")
 
     # 镔鑫球机下载与三种打包严格区分（按天分别打包绝不误入合并打包）
-    bx = prompts["镔鑫钢铁"]["球机图像下载"]
-    assert is_binxin_image_download(bx["下载球机原图并上传金睛"])
+    bx = prompts["镔鑫钢铁"]["废钢检判原图采集"]
+    assert is_binxin_image_download(bx["下载检判原图并上传金睛"])
     for per_day in ("按天分别打包目录下全部已筛好的【镔鑫】多标签与分割包", "打包 2026-12-18 的已筛【镔鑫】多标签与分割包"):
         assert is_binxin_multilabel_pack(per_day)
         assert not is_binxin_merged_pack(per_day)
@@ -213,7 +214,7 @@ def test_all_quick_prompts_hit_exact_expected_route():
     assert not is_binxin_image_download(merged)
 
     # 盛隆原图下载与筛图后打包
-    sl = prompts["盛隆钢铁"]["检判原图下载"]
+    sl = prompts["盛隆钢铁"]["废钢检判原图采集"]
     assert is_shenglong_image_download(sl["下载检判原图并上传金睛"])
     assert not mentions_shenglong_screen(sl["下载检判原图并上传金睛"])
     prompt = sl["本地初筛、复核并上传分类图"]

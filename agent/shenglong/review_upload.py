@@ -1,4 +1,4 @@
-"""人工定稿的盛隆分类包只进入指定金睛数据集。下载链路不引用此模块。"""
+"""人工定稿的分类包只进入指定金睛数据集。下载链路不引用此模块。"""
 
 from __future__ import annotations
 
@@ -21,10 +21,11 @@ from agent.yongfeng.scrap_uploader import (
 from .screen.feedback import atomic, encoded, now, safe
 
 TARGET = 26999
+TARGETS = {"shenglong": TARGET, "yongfeng": 28434, "binxin": 27053}
 REPORT = "金睛分类上传结果.json"
 
 
-def _send(packages, days):
+def _send(packages, days, target):
     with _upload_lock(), closing(AthenaClient()) as client:
         if (
             client.cfg.base_url.rstrip("/")
@@ -35,20 +36,20 @@ def _send(packages, days):
         if not client.cfg.username or not client.cfg.password:
             return "请在 BriefMe 顶部「账号密码」中配置金睛登录，再从本页上传。"
         client.login()
-        info = client.get_dataset(TARGET) or {}
+        info = client.get_dataset(target) or {}
         name = str(info.get("name") or "").strip()
-        if str(info.get("id")) != str(TARGET) or str(info.get("namespace")) != "1" or not name:
-            return "金睛分类库 26999 校验未通过，未上传。"
+        if str(info.get("id")) != str(target) or str(info.get("namespace")) != "1" or not name:
+            return f"金睛分类库 {target} 校验未通过，未上传。"
         for path, count in packages:
             day = path.parent.parent.name
             for file in (PENDING_FILE_NAME, RECORD_FILE_NAME):
                 safe(path.parent / file)
             pending = _load_pending(path.parent)
-            if any(k != path.name or row["dataset_id"] != TARGET for k, row in pending.items()):
+            if any(k != path.name or row["dataset_id"] != target for k, row in pending.items()):
                 return f"{day} 有其他入口的记录，请先核对，未继续提交。"
             if pending and _reconcile_pending(client, path.parent):
                 return f"{day} 上次导入仍待确认，未重复提交。"
-            item = upload_one_zip(ZipPlan(path, name), client, verified_dataset_id=TARGET)
+            item = upload_one_zip(ZipPlan(path, name), client, verified_dataset_id=target)
             if item.status not in {"uploaded", "skipped"}:
                 return f"{day} 尚未确认全部入库。请检查金睛任务，再核对并补传。"
             days.append(
@@ -64,17 +65,18 @@ def _send(packages, days):
 
 
 def submit(review, payload):
+    target = TARGETS[review.site]
     if (
         set(payload) != {"batch", "revision", "keep", "confirm", "target"}
         or payload["confirm"] is not True
-        or payload["target"] != TARGET
+        or payload["target"] != target
     ):
-        raise ValueError("请在复核页确认上传到金睛分类库 26999。")
+        raise ValueError(f"请在复核页确认上传到金睛分类库 {target}。")
     revision = payload["revision"]
     with review.approved_packages(payload["batch"], revision, payload["keep"]) as packages:
         days = []
         try:
-            error = _send(packages, days)
+            error = _send(packages, days, target)
         except CredentialAuthError:
             error = "金睛登录失效，请在 BriefMe 顶部「账号密码」中更新登录。"
         except EntryBusyError:
@@ -85,10 +87,10 @@ def submit(review, payload):
             # 认证及对象存储异常可能含敏感地址或凭据，不回显原始错误。
             error = "上传未完成。请检查网络、登录和其他上传任务，稍后核对并补传。"
         verified = sum(d["count"] for d in days)
-        summary = f"金睛 {TARGET} 已核对 {verified}/{payload['keep']} 张（含已有图片），{len(days)}/{len(packages)} 个日期。"
+        summary = f"金睛 {target} 已核对 {verified}/{payload['keep']} 张（含已有图片），{len(days)}/{len(packages)} 个日期。"
         result = dict(
             revision=revision,
-            target=TARGET,
+            target=target,
             time=now(),
             ok=not error,
             summary=summary,
@@ -112,7 +114,7 @@ def last_report(review, revision):
             result = json.loads(path.read_bytes())
             if (
                 isinstance(result, dict)
-                and result.get("target") == TARGET
+                and result.get("target") == TARGETS[review.site]
                 and result.get("revision") == revision
                 and isinstance(result.get("days"), list)
             ):

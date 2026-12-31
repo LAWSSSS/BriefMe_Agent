@@ -176,6 +176,7 @@ def _write_flow_mark(truck_dir: Path, flow_code: str) -> None:
 
 def _write_truck_meta(truck_dir: Path, detail: TruckDetail) -> None:
     payload = {
+        "site": "binxin",
         "flow_code": detail.flow_code,
         "car_number": detail.car_number,
         "materials": [[code, int(pct)] for code, pct in detail.materials],

@@ -51,7 +51,7 @@ def test_new_images_are_scanned(tmp_path):
     image = day / "truck_01.jpg"
     image.write_bytes(b"jpg")
 
-    run = artifacts.new_run("盛隆钢铁", "检判原图下载", "下载原图", output)
+    run = artifacts.new_run("盛隆钢铁", "废钢检判原图采集", "下载原图", output)
     artifacts.scan_new_artifacts(run, output)
 
     assert [item.path for item in run.artifacts] == [str(image)]

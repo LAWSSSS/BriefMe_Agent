@@ -70,6 +70,30 @@ def is_yongfeng_multilabel_pack(message: str) -> bool:
     return False
 
 
+def mentions_yongfeng_screen(message: str) -> bool:
+    if SHENGLONG_REVIEW.fullmatch((message or "").strip()):
+        return False
+    return _has_yongfeng(message or "") and bool(re.search(r"初筛|筛图复核|人工复核", message)) and "图" in message
+
+
+def mentions_binxin_screen(message: str) -> bool:
+    if SHENGLONG_REVIEW.fullmatch((message or "").strip()):
+        return False
+    return _has_binxin(message or "") and "图" in message and any(
+        term in message for term in ("初筛", "筛图复核", "人工复核")
+    )
+
+
+def screen_project(message):
+    if mentions_binxin_screen(message):
+        return "镔鑫钢铁"
+    return "永锋钢铁" if mentions_yongfeng_screen(message) else "盛隆钢铁"
+
+
+def mentions_image_screen(message: str) -> bool:
+    return mentions_shenglong_screen(message) or mentions_yongfeng_screen(message) or mentions_binxin_screen(message)
+
+
 def mentions_shenglong_screen(message: str) -> bool:
     """匹配包括咨询、否定在内的筛图原文，防止误入下载或人工打包分支。"""
     text = re.sub(r"\s+", "", message or "")
@@ -200,6 +224,8 @@ def is_yongfeng_dataset_upload(message: str) -> bool:
 
 
 def is_yongfeng_image_download(message: str) -> bool:
+    if mentions_yongfeng_screen(message):
+        return False
     if (
         action_guard(message)
         or is_help_or_capability_query(message)
@@ -267,6 +293,8 @@ _QUESTION_ONLY_CUES = ("是什么", "为什么", "区别", "什么意思", "在�
 
 
 def is_binxin_image_download(message: str) -> bool:
+    if mentions_binxin_screen(message):
+        return False
     if (
         action_guard(message)
         or is_help_or_capability_query(message)

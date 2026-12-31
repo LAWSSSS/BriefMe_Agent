@@ -13,12 +13,13 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from agent import artifacts
 from .screen import center, feedback
 from .screen.approval import Approval
-from .screen.batch import DATASET
 
 
 _PREFIX = "/briefme/shenglong-review"
 _KEY = re.compile(r"[a-f0-9]{32}")
-_EXPORT = "export_shenglong_review"
+def _export_tool(review):
+    return f"export_{review.site}_review"
+
 _HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -33,7 +34,7 @@ def review_url(run, path=None):
     if not run or run.get("status") != "success":
         return ""
     for item in run.get("artifacts") or ():
-        if (item.get("source_tool") == "screen_shenglong_images" and item.get("kind") == "html"
+        if (item.get("source_tool") in ("screen_shenglong_images", "screen_yongfeng_images", "screen_binxin_images") and item.get("kind") == "html"
                 and (item.get("metadata") or {}).get("approval")
                 and (not path or item.get("path") == str(path))
                 and _KEY.fullmatch(item.get("artifact_id") or "")):
@@ -50,7 +51,10 @@ def _from_history(key):
         item = next(a for a in run["artifacts"] if a["artifact_id"] == key)
         snapshot = Path(item["path"]).with_name("manifest.json")
         settings = item["metadata"]["approval"]
-        return run["run_id"], Approval(snapshot, settings["root"], settings["sha256"])
+        review = Approval(snapshot, settings["root"], settings["sha256"])
+        if item["source_tool"] != f"screen_{review.site}_images":
+            raise ValueError("复核任务与钢厂不符。")
+        return run["run_id"], review
     raise KeyError("未找到本次复核")
 
 
@@ -59,18 +63,18 @@ def _attach(run_id, review, result):
 
     def edit(run):
         # 输出中心只展示本次最新版本，旧版目录保留。下载时的分割包不能被覆盖。
-        run.artifacts = [a for a in run.artifacts if a.source_tool != _EXPORT]
+        run.artifacts = [a for a in run.artifacts if a.source_tool != _export_tool(review)]
         for day in result["days"]:
             artifacts.register_artifact(
-                run, directory / day["date"] / "datasets" / DATASET,
-                kind="zip", source_tool=_EXPORT, metadata={"date": day["date"], "review": result["revision"]},
+                run, directory / day["date"] / "datasets" / review.dataset,
+                kind="zip", source_tool=_export_tool(review), metadata={"date": day["date"], "review": result["revision"]},
             )
         counts = result.get("feedback", {})
         files = [("筛图明细.csv", "csv", "csv"), ("复核意见.json", "json", "changes")]
         if sum(counts.values()):
             files.append((Path(feedback.FOLDER) / feedback.INDEX, "csv", "feedback"))
         for name, kind, key in files:
-            artifacts.register_artifact(run, directory / name, kind=kind, source_tool=_EXPORT,
+            artifacts.register_artifact(run, directory / name, kind=kind, source_tool=_export_tool(review),
                                         metadata={"review": result["revision"], "file_key": key})
         artifacts.append_step(run, f"人工复核已导出 {result['keep']} 张，按日生成 {len(result['days'])} 个分类包。"
                               f"人工改判 {counts.get('removed', 0) + counts.get('rescued', 0)} 张，"
@@ -182,7 +186,7 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
             try:
                 def record(run):
                     for item in run.artifacts:
-                        if (item.source_tool == _EXPORT and item.kind == "zip"
+                        if (item.source_tool == _export_tool(review) and item.kind == "zip"
                                 and item.metadata.get("review") == report["revision"]):
                             item.metadata["classification_status"] = "verified" if report["ok"] else "unconfirmed"
                     artifacts.append_step(run, report["summary"] + report["error"])

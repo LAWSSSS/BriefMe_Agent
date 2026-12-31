@@ -10,7 +10,7 @@ from agent.image_download_route import (
     SHENGLONG_REVIEW,
     is_help_or_capability_query,
     mentions_both_plants,
-    mentions_shenglong_screen,
+    mentions_shenglong_screen, mentions_yongfeng_screen, mentions_binxin_screen,
 )
 from agent.intent_policy import action_guard
 from agent.shenglong.downloader import iter_download_images, parse_requested_dates
@@ -46,9 +46,31 @@ class ScreenRequest:
     scan_only: bool
     review: Path | None = None
     interactive: bool = False
+    site: str = "shenglong"
+
+    @property
+    def yongfeng(self):
+        return self.site == "yongfeng"
 
 
 def parse_screen_request(message: str) -> ScreenRequest:
+    if mentions_yongfeng_screen(message) or mentions_binxin_screen(message):
+        bx = mentions_binxin_screen(message)
+        plant = "镔鑫" if bx else "永锋"
+        if mentions_both_plants(message):
+            raise ValueError("请只指定一家钢厂。")
+        match = re.fullmatch(rf"初筛(?:保存目录下)?(.+?)的(?:【{plant}】|{plant})检判原图(?:并打开人工复核页)?", message.strip())
+        if not match:
+            raise ValueError(f"请发送「初筛保存目录下全部日期的【{plant}】检判原图并打开人工复核页」。")
+        if bx:
+            from agent.bxsteel.downloader import parse_requested_dates as local_dates
+        else:
+            from agent.yongfeng.downloader import parse_requested_dates as local_dates
+        period = match[1].strip().replace("～", "到").replace("~", "到")
+        dates = local_dates(period)
+        if period != "全部日期" and (not dates or re.search(r"[^0-9年月日昨天近周上至到、，, .~～/-]", period)):
+            raise ValueError("请填写全部日期、YYYY-MM-DD 或起止日期。")
+        return ScreenRequest(dates or None, False, True, interactive=True, site="binxin" if bx else "yongfeng")
     if not mentions_shenglong_screen(message) or mentions_both_plants(message):
         raise ValueError("请单独指定【盛隆】原图。")
     if "复核意见" in message or re.match(r"^应用(?:【盛隆】|盛隆)筛图复核", message.strip()):
@@ -105,8 +127,14 @@ def parse_screen_request(message: str) -> ScreenRequest:
 def run_screen_request(dest, request, emit):
     """先校验离线环境。联动下载时只使用本次下载和续传命中的文件。"""
     check_cancelled()
-    info = learning.status()
-    emit(info["title"] + "。" + info["detail"])
+    if request.site != "shenglong":
+        if request.site == "binxin":
+            from agent.bxsteel.screen import source_root
+            dest = source_root(dest)
+        emit("本地初筛，使用共享 v5 基础模型，请人工核对结果。")
+    else:
+        info = learning.status()
+        emit(info["title"] + "。" + info["detail"])
     engine = ScreeningModel()
     sources = None
     download = None
@@ -132,7 +160,7 @@ def run_screen_request(dest, request, emit):
     emit("正在本地筛图，原图保留")
     for event in iter_screen(
         dest, dates=request.dates, scan_only=request.scan_only, check=check_cancelled,
-        engine=engine, sources=sources, review=request.review, interactive=request.interactive,
+        engine=engine, sources=sources, review=request.review, interactive=request.interactive, site_id=request.site,
     ):
         if event["type"] == "progress":
             emit(event["message"])
