@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.shenglong.screen import feedback, learning
+from agent.shenglong.screen import center, feedback, learning
 from agent.shenglong.screen.approval import Approval
 from agent.shenglong.screen.batch import screen_from_disk
 from test_shenglong_review import DAY, GOOD, NEXT, ORIGIN, photo, setup_batch
@@ -50,7 +50,7 @@ def batch(tmp_path):
     return Approval(Path(result["manifest"]), **result["approval"])
 
 
-def open_live(page, batch, upload=None):
+def open_live(page, batch, upload=None, sync=None):
     """拦截页面请求，不连接外网。调用实际的图片读取和打包逻辑。"""
     url = ORIGIN + "/review"
 
@@ -62,8 +62,13 @@ def open_live(page, batch, upload=None):
             uid = request.url.split("/")[-1].split("?")[0]
             data, mime = batch.image(uid)
             return route.fulfill(content_type=mime, body=data)
+        if request.url == url + "/sync" and sync:
+            assert request.method == "POST" and request.post_data_json == {"confirm": True}
+            assert request.headers["x-briefme-review"] == "confirm"
+            sync()
+            return route.fulfill(status=202, json={"scheduled": True})
         if request.url == url + "/training":
-            return route.fulfill(json=learning.status())
+            return route.fulfill(json=batch.training())
         if request.url == url + "/export" and request.method == "POST":
             return route.fulfill(json=batch.publish(request.post_data_json))
         if request.url == url + "/upload" and request.method == "POST" and upload:
@@ -204,6 +209,9 @@ def test_feedback_only_mobile_confirmation_and_resume(page, batch):
     page.set_viewport_size({"width": 390, "height": 844})
     open_live(page, batch)
     assert "基础权重定版" in page.inner_text("#learningTitle")
+    assert "单机模式 · 未接入审核中心" in page.inner_text("#reviewStatus")
+    assert ".bmprofile" in page.inner_text("#reviewStatus")
+    assert not page.locator("#reviewStatus button").count()
     page.click("#learningPanel summary")
     assert "首次需要 80 张" in page.inner_text("#learningPanel")
     assert page.locator("#export").is_disabled()
@@ -221,6 +229,8 @@ def test_feedback_only_mobile_confirmation_and_resume(page, batch):
     page.get_by_role("heading", name="已保存审核结果 · 未生成 ZIP").wait_for()
     page.wait_for_function('document.querySelector("#exportLearning")?.textContent.includes("样本积累中")')
     assert not list(batch.directory.rglob("*.zip"))
+    assert "入包 0 张 · 不入包 8 张" in page.inner_text("#exportStatus")
+    assert "本机训练" in page.inner_text("#exportStatus")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert page.locator("#publish").evaluate("x=>x.scrollWidth<=x.clientWidth")
     page.reload()
@@ -245,8 +255,6 @@ def test_both_directions_are_counted_without_unreviewed_frames(page, tmp_path):
 
 
 def test_center_explicit_agreement_and_offline_queue(page, tmp_path, monkeypatch):
-    from agent.shenglong.screen import center
-
     monkeypatch.setenv(center.PROFILE_ENV, str(tmp_path / "fixture.bmprofile"))
     monkeypatch.setattr(center, "kick", lambda: None)
     job, _ = setup_batch(tmp_path)
@@ -260,6 +268,10 @@ def test_center_explicit_agreement_and_offline_queue(page, tmp_path, monkeypatch
     page.get_by_text("确认原判 1 张", exact=False).wait_for()
     page.locator("#exportLearning").filter(has_text="本机待补传 1 批").wait_for()
     assert learning.status()["pending"] == 1
+    assert "待补传 · 未获回执" in page.inner_text("#exportStatus")
+    assert "等待训练进度" in page.inner_text("#exportStatus")
+    assert "已评估" not in page.inner_text("#exportStatus")
+    assert "入包 1 张 · 不入包 0 张" in page.inner_text("#reviewStatus")
     assert job.download(job._current(), "feedback")[0].is_file()
 
 @pytest.mark.parametrize("local_first", [False, True])
@@ -303,3 +315,62 @@ def test_confirm_classification_or_export_then_retry(page, tmp_path, local_first
     page.click("#last")
     assert page.locator("#sendClass").is_hidden()
     assert "不包含此后改选" in page.inner_text("#publishBody")
+
+
+def test_classification_receipt_is_separate_from_review_and_drafts(page, tmp_path, monkeypatch):
+    from test_shenglong_center import MemoryLink, state
+
+    monkeypatch.setenv(center.PROFILE_ENV, str(tmp_path / "fixture.bmprofile"))
+    monkeypatch.setattr(center, "kick", lambda: None)
+    monkeypatch.setattr(center, "_ensure_base", lambda link: None)
+    monkeypatch.setattr(center, "_read_profile", lambda path: {})
+    job, _ = setup_batch(tmp_path)
+    calls = []
+
+    def upload(payload):
+        calls.append(payload)
+        return {"target": 26999, "ok": True, "revision": job._current(), "days": []}
+
+    class Link(MemoryLink):
+        def request(self, path, data=None):
+            if path == "state" and self.reviews:
+                rows = [dict(row, part="train") for row in self.reviews[-1]["rows"]]
+                return dict(state(), progress=learning._eligibility(rows, []))
+            return super().request(path, data)
+
+    link = Link()
+    monkeypatch.setattr(center, "Link", lambda _: link)
+    assert center.sync_once()
+    page.set_viewport_size({"width": 375, "height": 850})
+    open_live(page, job, upload, center.sync_once)
+    page.click("[data-mode=all]")
+    page.locator(".actions .drop").first.click()
+    page.locator(".actions .keep").nth(3).click()
+    assert "草稿未提交" in page.inner_text("#reviewStatus")
+    page.click("#export")
+    page.click("#sendClass")
+    page.get_by_text("金睛 26999 · 已核对入库").wait_for()
+    card = page.locator("#exportStatus")
+    card.filter(has_text="待补传 · 未获回执").wait_for()
+    assert "已评估" not in card.inner_text()
+    card.get_by_role("button", name="立即同步").click()
+    card.filter(has_text="服务器已签收").wait_for()
+    assert "入包 1 张 · 不入包 1 张" in card.inner_text()
+    assert "已评估 · 未启动训练" in card.inner_text() and "有效图 2/80" in card.inner_text()
+    assert job.training()["review"]["digest"] in card.inner_text()
+    assert len(calls) == 1 and len(link.reviews) == 1
+    assert page.locator("#publish").evaluate("el=>el.scrollWidth<=el.clientWidth")
+    page.reload()
+    assert "服务器已签收" in page.inner_text("#reviewStatus")
+    page.click("[data-mode=all]")
+    page.locator(".actions .keep").first.click()
+    assert "服务器已签收" not in page.inner_text("#reviewStatus")
+    page.click("#last")
+    assert "服务器已签收" in card.inner_text() and "入包 1 张 · 不入包 1 张" in card.inner_text()
+    page.click("#cancelPublish")
+    page.click("#export")
+    page.click("#confirmPublish")
+    card.filter(has_text="待补传").wait_for()
+    assert "服务器已签收" not in card.inner_text()
+    assert "入包 2 张 · 不入包 0 张" in card.inner_text()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

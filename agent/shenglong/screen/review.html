@@ -165,6 +165,23 @@ body:has(dialog[open]){overflow:hidden}
 @media(max-width:710px){header>div{padding:15px 0}.summary{gap:6px}.summary button{flex:1;font-size:13px;padding:5px 9px;justify-content:center;white-space:nowrap}.summary strong{margin:0;font-size:16px}#bar{position:static}.controls>*{min-width:0;max-width:100%;flex:1 1 40%}.controls .reset{flex:0 0 auto}input{width:100%}main,header>div,footer{width:92%}.brand{font-size:17px}.actions button{padding:6px 10px}}
 @media(max-width:440px){.bulk .wide{display:none}.pager button{padding:3px 8px}.pager select{padding:6px 2px}}
 @media(max-width:365px){#bar .bulk{gap:4px}#bar .bulk button{padding:6px}#bar .line:has(#clearPicks:not([hidden])) #last{display:none}}
+.review-status{display:grid;grid-template-columns:1fr 1.12fr 1.48fr;margin-top:14px;border:1px solid var(--line);border-radius:12px;background:#fff;overflow:hidden;font-size:13px;line-height:1.5;color:var(--muted)}
+.status-cell{min-width:0;overflow-wrap:anywhere;padding:12px 16px}
+.status-cell+.status-cell{border-left:1px solid var(--line)}
+.status-cell strong{display:block;margin:3px 0;color:var(--ink);font-size:16px;font-variant-numeric:tabular-nums}
+.review-status .warn{color:var(--amber)}.review-status .ok{color:var(--green)}
+.sync-line{grid-column:1/-1;display:flex;align-items:center;gap:8px;padding:6px 14px;background:#f4f8fd;border-top:1px solid var(--line)}
+.sync-line button{margin-left:auto;white-space:nowrap;padding:3px 9px;font-size:13px;color:var(--blue)}
+#publish .review-status{display:block;margin:0 0 12px}
+#publish .status-cell{padding:8px 12px;border-left:none}
+#publish .status-cell+.status-cell{border-top:1px solid var(--line)}
+#publish .status-cell strong{display:inline;margin-left:12px;font-size:14px}
+#publish .status-cell span{display:block}
+@media(max-width:850px){
+ .review-status{display:block}.review-status .status-cell{padding:8px 12px;border-left:none}
+ .status-cell+.status-cell{border-top:1px solid var(--line)}
+ .status-cell strong{display:inline;margin-left:10px;font-size:14px}.status-cell span{display:block}
+}
 #learningPanel{padding:10px 0;font-size:14px}
 #learningPanel summary{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
 #learningBadge{display:inline-block;padding:2px 9px;border-radius:5px;background:#e2f3ef;color:#006554;font-size:13px;font-weight:600;margin:0 9px 0 3px}
@@ -192,6 +209,7 @@ body:has(dialog[open]){overflow:hidden}
 </div></header>
 <main>
 <details id="labelPanel" hidden><summary id="labelTitle"></summary><p>本批已判断画面。暂不把这些图放进分类包。请按车次补齐或更正原始料型后重新筛图，无需逐张改选。</p><div id="labelList" class="controls"></div></details>
+<section id="reviewStatus" class="review-status" aria-label="本批审核与训练进度" hidden></section>
 <details id="learningPanel" hidden>
 <summary><span id="learningBadge">模型状态</span><span id="learningTitle"></span></summary>
 <div id="learningInfo">
@@ -333,17 +351,111 @@ options("camera","全部点位","station",x=>x+" 号");
 options("truck","全部车次","truck");
 options("reason","全部原因","reason",x=>meta.reasons[x]);
 setText("version","本批初筛 "+meta.created.slice(0,16).replace("T"," ")+"  ·  "+meta.version+(meta.head?" + "+meta.head.slice(0,8):""));
-let trainingTimer,trainingSeq=0;
+let trainingTimer,trainingSeq=0,trainingData,refreshError="",syncTip="";
+const localTime=iso=>new Date(iso).toLocaleString("zh-CN",{hour12:false});
+function receiptStatus(data,result,draft,n){
+ if(!data||data.state==="error")return ["回流状态未知",data?.note||"正在读取本机记录。","warn"];
+ if(result?.warning&&!draft)return ["请核对回流记录",result.warning,"warn"];
+ if(!data.central)return ["单机模式 · 未接入审核中心","仅保存在本机。要回流，请导入本机专属 .bmprofile。","warn"];
+ const r=data.review;
+ if(draft||!result)return [draft?"草稿未提交":"等待人工定稿","确认导出后自动回流，与金睛入库分开处理。"];
+ if(r?.revision!==result.revision)return ["正在核对本版","若其他页面已重新导出，请刷新核对。"];
+ if(r.delivery==="received"){
+  const stamp=r.at?"回执 "+r.digest+" · 核验于 "+localTime(r.at):"旧版已核验，未记录时间。";
+  return [n?"服务器已签收":"撤销已签收",stamp,"ok"];
+ }
+ if(r.delivery==="pending")return [n?"待补传 · 未获回执":"撤销待补传","已保存到本机，联网后自动重试。","warn"];
+ if(r.delivery==="empty"&&!n)return ["无需回流","本次没有人工标注。模型预选不算人工确认。"];
+ return ["本版未确认登记","请检查学习库和本批原图，重新确认导出。","warn"];
+}
+function trainingStatus(data,result,draft){
+ if(!data||data.state==="error")return ["状态未知","请检查本机学习库。","warn"];
+ const r=data.review,server=data.central,p=data.progress;
+ if(server&&(!data.last_sync||(r?.delivery==="received"&&!r.fresh)))
+  return ["等待训练进度",(data.last_sync?"签收后还未取得最新进度。":"")+"首轮需有效图 80 张，两类各至少 20 张，覆盖 8 车、2 天。"];
+ const titles={running:"训练中",queued:"已排队",failed:"训练失败",interrupted:"训练中断",stale:"标签已更新",
+               rejected:"上次验证未通过",accepted:"上次验证通过",published:"模型已更新"};
+ const behind=server&&(draft||r?.delivery==="pending"||(result&&r?.revision!==result.revision));
+ const checked=server&&r?.delivery==="received"&&r.fresh&&!behind;
+ const prior=["accepted","rejected","published"].includes(data.state);
+ let title=titles[data.state];
+ if(!title||prior)title=p.needed.length?(checked?"已评估 · 未启动训练":"未启动训练"):"已满足样本条件，等待调度";
+ const detail=[];
+ if(p.needed.length)detail.push(p.needed.join("、")+"。");
+ else detail.push("有效图 "+p.total+" 张，入包 "+p.keep+" 张，不入包 "+p.drop+" 张。");
+ if(data.conflicts)detail.push(data.conflicts+" 张有冲突，暂不计入。");
+ if(prior)detail.push(titles[data.state]+"。");
+ if(["failed","interrupted","rejected","stale"].includes(data.state))detail.push(data.latest?.note);
+ if(behind)detail.push("以上为上次统计，本版尚未确认回流。");
+ return [title,detail.join(" "),["failed","interrupted"].includes(data.state)?"warn":""];
+}
+function drawStatus(host,result,draft,counts){
+ const data=trainingData,server=data?.central;
+ const cell=(label,[value,hint,tone])=>{
+  const el=make("div","status-cell","");
+  el.append(make("small","",label),make("strong",tone||"",value),make("span","",hint));
+  return el;
+ };
+ const n=counts.keep+counts.drop;
+ host.hidden=false;
+ host.replaceChildren(
+  cell(draft?"本批人工标注 · 草稿":result?"人工定稿 · "+result.revision.slice(0,8):"本批人工标注",
+       ["入包 "+counts.keep+" 张 · 不入包 "+counts.drop+" 张",server?"只计主动标注，含确认原判。":"只计改判和待复核定稿。"]),
+  cell("审核回流",receiptStatus(data,result,draft,n)),
+  cell(server?"中心训练 · 全员有效样本":"本机训练",trainingStatus(data,result,draft))
+ );
+ if(server||refreshError){
+  const line=make("div","sync-line","");
+  const last=data?.last_sync?"最近同步 "+localTime(data.last_sync):"等待首次同步";
+  const queue=data?.pending?"本机待补传 "+data.pending+" 批":"";
+  const note=[server?last:"",queue,data?.sync_error,refreshError,syncTip].filter(Boolean).join(" · ");
+  line.append(make("span",data?.sync_error||refreshError?"warn":"",note));
+  if(server){
+   const b=click("立即同步",syncCenter);
+   b.title="补传本机所有待传批次并检查模型更新，不上传金睛";
+   b.disabled=!!syncTip;line.append(b);
+  }
+  host.append(line);
+ }
+}
+function drawReview(){
+ if(!live)return;
+ const counts={keep:0,drop:0};
+ for(const label of Object.values(choices))counts[label]++;
+ drawStatus($("reviewStatus"),previous,dirty,counts);
+ const dialog=$("exportStatus");
+ if(dialog&&previous)drawStatus(dialog,previous,false,previous.manual);
+}
+function exportStatus(result){
+ const el=make("section","review-status","");
+ el.id="exportStatus";body.prepend(el);
+ drawStatus(el,result,false,result.manual);
+ refreshTraining();
+}
+async function syncCenter(){
+ syncTip="正在请求同步…";drawReview();
+ try{
+  const response=await fetch(endpoint+"/sync",{method:"POST",headers:{"Content-Type":"application/json","X-BriefMe-Review":"confirm"},
+   body:JSON.stringify({confirm:true}),credentials:"same-origin",cache:"no-store"});
+  if(!response.ok)throw Error();
+  syncTip="已请求后台同步，等待更新。";
+ }catch(_){
+  syncTip="同步请求失败，请检查 BriefMe 是否已打开。";
+ }
+ drawReview();
+ setTimeout(()=>{syncTip="";refreshTraining()},2500);
+}
 function showTraining(data){
  if(!live||!data)return;
+ trainingData=data;refreshError="";drawReview();
  const p=data.progress, active=["running","queued"].includes(data.state);
  $("learningPanel").hidden=false;
  const badge=({running:"后台训练中",queued:"等待训练",failed:"训练失败",error:"请检查学习库",rejected:"保留当前模型",interrupted:"训练中断",stale:"待重新训练"})[data.state];
- setText("learningBadge",badge||("有效样本 "+p.total+" 张"));
+ setText("learningBadge",badge||(data.central&&!data.last_sync?"等待中心进度":"有效样本 "+p.total+" 张"));
  $("learningBadge").classList.toggle("warn",["failed","error","interrupted"].includes(data.state));
  setText("learningTitle",data.title);
  const stats=(data.central&&data.last_sync?"全员合计 · ":"本机 · ")+"有效样本 "+p.total+" 张 · 人工入包 "+p.keep+" · 人工不入包 "+p.drop+" · "+p.trucks+" 个车次 · "+p.days+" 天";
- setText("learningData",stats);
+ setText("learningData",data.central&&!data.last_sync?"尚未取得全员统计。":stats);
  setText("learningDetail",data.detail);
  const report=data.latest?.report;
  $("learningMetrics").hidden=!report?.metrics;
@@ -353,7 +465,8 @@ function showTraining(data){
  }
  if($("exportLearning"))setText("exportLearning",data.title+"。"+data.detail);
  clearTimeout(trainingTimer);
- if(active||data.central)trainingTimer=setTimeout(refreshTraining,active?3000:12000);
+ const waiting=data.review?.delivery==="pending"||(data.review?.delivery==="received"&&!data.review.fresh);
+ if(active||data.central)trainingTimer=setTimeout(refreshTraining,active||waiting?3000:12000);
 }
 async function refreshTraining(){
  if(!live||["binxin","yongfeng"].includes(meta.site))return;
@@ -364,12 +477,16 @@ async function refreshTraining(){
   const info=await response.json();
   if(seq===trainingSeq)showTraining(info);
  }catch(_){
-  if(seq===trainingSeq)setText("learningDetail","状态刷新失败。请确认 BriefMe 已打开，稍后再试。");
+  if(seq===trainingSeq){
+   refreshError="刷新失败，显示上次记录。请检查 BriefMe 是否已打开。";
+   setText("learningDetail",refreshError);drawReview();
+   clearTimeout(trainingTimer);trainingTimer=setTimeout(refreshTraining,12000);
+  }
  }
 }
 $("refreshTraining").onclick=refreshTraining;
 if(central){
- const p=make("p","","已接入共享审核中心。点击与原判相同的选项也算人工确认。按「还原」可撤销。导出后仅同步明确标注的图片和对应意见。");
+ const p=make("p","","已配置共享审核中心。点击与原判相同的选项也算人工确认。按「还原」可撤销。导出后仅同步明确标注的图片和对应意见。");
  $("learningInfo").prepend(p);
 }
 showTraining(meta.learning);
@@ -558,6 +675,7 @@ $("zoom").onkeydown=e=>{
 function render(message=""){
  const currentSignature=signature();
  dirty=currentSignature!==saved;
+ drawReview();
  if(live){
   if(renderedSignature!==currentSignature){
    renderedSignature=currentSignature;
@@ -724,12 +842,14 @@ async function publishReview(payload,upload){
    $("publicationError").hidden=false;return;
   }
   previous=reply;saved=signature();dirty=false;drafted=false;edits.length=0;
+  // 重新定稿可能恢复到以前的选择，须重新查询最新版回执。
+  if(trainingData?.central)trainingData={...trainingData,review:null};
   try{
    localStorage.removeItem(draftKey);
    localStorage.setItem("briefme-review:published",String(Date.now()));
   }catch(_){}
   if(parent!==window)parent.postMessage("briefme-review:exported",location.origin);
-  if(upload)await sendPackages(reply);
+  if(upload){exportStatus(reply);await sendPackages(reply)}
   else showResult(reply);
  }catch(_){
   setText("publicationError","未收到导出结果。请检查 BriefMe 是否仍在运行。可重试，同一选择不会重复打包。");
@@ -813,8 +933,8 @@ function showResult(result){
    docs.append(link("feedback","回流明细 CSV"));
   }
   panel.append(note);body.append(panel);
-  refreshTraining();
  }
+ exportStatus(result);
  if(result.recorded===false)body.append(make("p","","文件已保存，但未登记到任务历史。请从本页取包。"));
  setText("cancelPublish","继续复核");
  confirmButton.hidden=window===parent;

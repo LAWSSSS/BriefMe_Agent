@@ -305,3 +305,81 @@ def test_join_waits_for_local_worker_and_protects_identity(tmp_path, monkeypatch
     with pytest.raises(ValueError):
         center.join(different)
     assert center._read_profile(center.profile_path())["client"] == "one"
+
+
+def test_review_receipt_with_separate_hub_and_current_limits(member, tmp_path, monkeypatch):
+    """用独立的中心库走完实际收件、去重、条件判断和撤销，不启动训练。"""
+    monkeypatch.setattr(hub, "MIN_FREE", 0)
+    server = tmp_path / "server"
+    with monkeypatch.context() as m:
+        m.setenv("SHENGLONG_SCREEN_LEARNING_DIR", str(server))
+        with feedback.database(write=True):
+            pass
+
+    class LocalHub:
+        def request(self, path, data=None):
+            with monkeypatch.context() as m:
+                m.setenv("SHENGLONG_SCREEN_LEARNING_DIR", str(server))
+                if path == "state":
+                    return hub.snapshot()
+                if path == "review":
+                    return hub.commit_review("test", json.loads(data))
+                sha = path.removeprefix("photo/")
+                hub.store_photo(sha, data)
+                return {"stored": sha}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(center, "Link", lambda _: LocalHub())
+    job, _ = setup_batch(tmp_path / "review")
+    assert job.training()["review"]["delivery"] == "draft"
+    assert center.sync_once()
+    empty = job.publish(choice(job))
+    assert job.training()["review"]["delivery"] == "empty"
+    result = job.publish(choice(job, {"000001": "drop", "000004": "keep"}, 1, empty["revision"]))
+    assert result["manual"] == {"drop": 1, "keep": 1}
+    assert job.training()["review"]["delivery"] == "pending"
+    assert center.sync_once()
+    info = job.training()
+    receipt = info["review"]
+    assert receipt["delivery"] == "received" and receipt["fresh"] and receipt["at"]
+    assert receipt["revision"] == result["revision"] and len(receipt["digest"]) == 12
+    assert info["progress"]["total"] == 2 and "有效图 2/80" in info["progress"]["needed"]
+    assert info["state"] == "idle" and info["pending"] == 0
+    other, _ = setup_batch(tmp_path / "other")
+    assert other.training()["review"]["delivery"] == "draft"
+    job.publish(choice(job, revision=result["revision"]))
+    assert job.training()["review"] == {"delivery": "pending", "revision": empty["revision"]}
+    assert center.sync_once()
+    assert job.training()["progress"]["total"] == 0
+    assert job.training()["review"]["digest"] != receipt["digest"]
+    learning._launch.assert_not_called()
+
+
+def test_old_snapshot_and_invalid_receipt_are_not_confirmation(member, tmp_path, monkeypatch):
+    job, _ = setup_batch(tmp_path)
+    link = MemoryLink()
+    monkeypatch.setattr(center, "Link", lambda _: link)
+    assert center.sync_once()
+    job.publish(choice(job, {"000002": "keep"}, 3))
+    request = link.request
+
+    def invalid(path, data=None):
+        response = request(path, data)
+        if response.get("status") == "ok":
+            response["digest"] = "0" * 64
+        return response
+
+    monkeypatch.setattr(link, "request", invalid)
+    assert not center.sync_once()
+    assert job.training()["review"]["delivery"] == "pending"
+    monkeypatch.setattr(link, "request", request)
+    with monkeypatch.context() as m:
+        m.setattr(center, "_ensure_base", MagicMock(side_effect=ValueError()))
+        assert not center.sync_once()
+    receipt = job.training()["review"]
+    assert receipt["delivery"] == "received" and not receipt["fresh"]
+    assert center.sync_once()
+    assert job.training()["review"]["fresh"]
+    assert len(link.reviews) == 2  # 收件已确认，后续仅更新进度。

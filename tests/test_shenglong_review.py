@@ -293,3 +293,27 @@ def test_review_does_not_follow_changed_folders(tmp_path):
     with pytest.raises(ValueError):
         batch.image("000001", full=True)
     assert (other / "source.jpg").read_bytes() == before
+
+
+def test_review_sync_requires_local_confirmation_and_enrollment(tmp_path, monkeypatch):
+    from agent.shenglong.screen import center
+
+    client, url, batch, _, _ = web_batch(monkeypatch, tmp_path)
+    wake = MagicMock()
+    monkeypatch.setattr(center, "kick", wake)
+    with client:
+        assert "未接入共享审核中心" in client.get(url + "/training").json()["detail"]
+        assert client.post(url + "/sync", headers=HEADERS, json={"confirm": True}).status_code == 409
+        monkeypatch.setenv(center.PROFILE_ENV, str(tmp_path / "fixture.bmprofile"))
+        assert client.get(url + "/training").json()["review"]["delivery"] == "draft"
+        assert client.get(url + "/sync").status_code == 405
+        assert client.post(url + "/sync", json={"confirm": True}).status_code == 403
+        assert client.post(url + "/sync", headers=HEADERS, json={"confirm": 1}).status_code == 403
+        wake.assert_not_called()
+        assert client.post(url + "/sync", headers=HEADERS, json={"confirm": True}).status_code == 202
+        wake.assert_called_once()
+        result = client.post(url + "/export", headers=HEADERS, json=choice(batch, {"000001": "drop"}, 1)).json()
+        assert result["manual"] == {"keep": 0, "drop": 1}
+        assert client.get(url + "/training").json()["review"] == {
+            "revision": result["revision"], "delivery": "pending",
+        }

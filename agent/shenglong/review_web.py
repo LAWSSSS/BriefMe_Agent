@@ -11,7 +11,7 @@ from fastapi import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from agent import artifacts
-from .screen import feedback, learning
+from .screen import center, feedback
 from .screen.approval import Approval
 
 
@@ -126,10 +126,21 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
         if not _local(request, key):
             return _error("请从本机打开。", 403)
         try:
-            _, review = lookup(key)
-            return JSONResponse(None if review.site != "shenglong" else learning.status(), headers=_HEADERS)
+            return JSONResponse(lookup(key)[1].training(), headers=_HEADERS)
         except (KeyError, ValueError, OSError):
             return _error("未找到对应的初筛批次。", 404)
+
+    def sync(request: Request, key: str, payload: dict):
+        if not _local(request, key) or set(payload) != {"confirm"} or payload["confirm"] is not True:
+            return _error("请从本机复核页确认同步。", 403)
+        try:
+            lookup(key)
+        except (KeyError, ValueError, OSError):
+            return _error("未找到对应的初筛批次。", 404)
+        if not center.enrolled():
+            return _error("请先导入本机的接入文件。", 409)
+        center.kick()
+        return JSONResponse({"scheduled": True}, status_code=202, headers=_HEADERS)
 
     def image(request: Request, key: str, uid: str, full: bool = False):
         if not _local(request, key):
@@ -196,7 +207,7 @@ def mount_review_routes(app, *, lookup=_from_history, on_complete=_attach):
 
     for suffix, endpoint, method in (
         ("", page, "GET"), ("/image/{uid}", image, "GET"), ("/training", training, "GET"),
-        ("/export", publish, "POST"), ("/upload", upload, "POST"),
+        ("/sync", sync, "POST"), ("/export", publish, "POST"), ("/upload", upload, "POST"),
         ("/files/{revision}/{name}", download, "GET"),
     ):
         app.add_api_route(path + suffix, endpoint, methods=[method], include_in_schema=False,
