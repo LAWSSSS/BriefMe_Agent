@@ -292,7 +292,7 @@ def test_local_review_from_gradio_quick_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(screen_route, "iter_download_images", remote)
     monkeypatch.setattr(app, "_save_download_dir_preference", lambda _: None)
     monkeypatch.setattr(artifacts, "ARTIFACT_HISTORY_PATH", tmp_path / "history.json")
-    project, business, command = "盛隆钢铁", "检判原图下载", "本地初筛、复核并上传分类图"
+    project, business, command = "盛隆钢铁", "废钢检判原图采集", "本地初筛、复核并上传分类图"
     message = app._quick_prompts()[project][business][command]
     demo = app.build_ui()
     route = next(f.fn for f in demo.fns.values() if getattr(f.fn, "__name__", "") == "_cancelled_route_handler")
@@ -315,7 +315,7 @@ def test_local_agent_no_credentials_no_network(agent, tmp_path, monkeypatch):
     monkeypatch.setattr(screen_route, "iter_download_images", remote)
     cb = []
     (tmp_path / "download_progress.log").write_text("old")
-    original = core.new_run("盛隆", "检判原图下载", ALL, str(tmp_path)).to_dict()
+    original = core.new_run("盛隆", "废钢检判原图采集", ALL, str(tmp_path)).to_dict()
     reply, session = agent.chat(
         ALL, {"messages": [], "current_run": original}, on_status=cb.append, output_dir=str(tmp_path)
     )

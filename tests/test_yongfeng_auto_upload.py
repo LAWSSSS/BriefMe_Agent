@@ -14,11 +14,11 @@ def test_yongfeng_dates_and_preserved_preview():
     funcs = {f.fn.__name__: f.fn for f in demo.fns.values() if hasattr(f.fn, "__name__")}
     command = "下载检判原图并上传金睛"
     draft = "下载 2026-12-20、2026-12-23 的【永锋】检判原图并上传金睛"
-    assert funcs["_fill_message"](draft, "永锋钢铁", "检判原图下载与上传", command)[0] == draft
+    assert funcs["_fill_message"](draft, "永锋钢铁", "废钢检判原图采集", command)[0] == draft
     route = funcs["_cancelled_route_handler"]
     message = "下载 的【永锋】检判原图并上传金睛"
     frames = list(route(message, [{"role": "user", "content": message}], {}, "./downloads",
-                        "永锋钢铁", "检判原图下载与上传", command))
+                        "永锋钢铁", "废钢检判原图采集", command))
     session = frames[-1][2]
     assert session["pending_yongfeng_dates"]
     for text, days in [("2026-12-20", [20]), ("2026-12-20、2026-12-22", [20, 22]),

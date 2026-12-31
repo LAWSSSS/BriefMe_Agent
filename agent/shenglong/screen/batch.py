@@ -16,7 +16,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from . import classifier, feedback, learning
-from .engine import BLOCKED, MODEL_SHA256, REASONS, STATIONS, VERSION, Scores, ScreeningModel, choose
+from .engine import BLOCKED, MODEL_SHA256, REASONS, STATIONS, VERSION, Scores, ScreeningModel, choose, choose_base
 from .review import write_review
 
 
@@ -71,7 +71,7 @@ def _sources(root, selected, check):
                 if src.is_symlink() or src.is_file():
                     files.append(src)
     if not files:
-        raise ValueError("未找到原图。请选择包含「日期/车次/原图」的盛隆下载目录。")
+        raise ValueError("未找到原图。请选择包含「日期/车次/原图」的原图下载目录。")
     return files
 
 
@@ -82,7 +82,7 @@ def _raw(root, src):
     return src.read_bytes()
 
 
-def _inspect(root, src, model, duplicate, preview, head=None):
+def _inspect(root, src, model, duplicate, preview, head=None, site_id="shenglong"):
     day = src.parent.parent.name
     relative = src.relative_to(root).as_posix()
     match = FORM.fullmatch(src.stem)
@@ -116,7 +116,15 @@ def _inspect(root, src, model, duplicate, preview, head=None):
         # 缺人工料型不应让整车跳过图像判断。画面结论和能否作为训练样本分开记。
         valid_label = (LABEL.fullmatch(match[2]) and "unknown" not in match[2].lower()
                        and 0 < max(map(int, match[2].split("_")[1::2])) <= 100)
-        if station not in STATIONS:
+        if site_id == "binxin":
+            valid_label = True  # 已逐图核对车次元数据及原始料型占比
+        if site_id == "yongfeng":
+            from agent.yongfeng.scrap_dict import DOWNLOAD_MAIN_TYPES
+            names = {en: zh for zh, en in DOWNLOAD_MAIN_TYPES.values()}
+            label = match[2]
+            valid_label = (label in names and src.parent.name.startswith(day + "_")
+                           and re.search(r"_" + re.escape(names[label]) + r"(?:_[0-9]+)?$", src.parent.name) is not None)
+        if (site_id == "shenglong" and station not in STATIONS) or not int(station):
             row["reason"] = "station"
         elif im.width < 640 or abs(im.width / im.height - 16 / 9) > .10:
             row["reason"] = "shape"
@@ -130,7 +138,7 @@ def _inspect(root, src, model, duplicate, preview, head=None):
                            head_score=None if p is None else round(p, 6))
             else:
                 scores = model.score(im)
-                row["decision"], row["reason"] = choose(scores, station)
+                row["decision"], row["reason"] = choose_base(scores) if site_id != "shenglong" else choose(scores, station)
             row["scores"] = scores.serializable()
         if not valid_label:
             row["needs_label"] = True
@@ -161,6 +169,8 @@ def _load_review(path):
 def _batch_id(rows, selected, scoped, head):
     # 绑定版本、文件相对位置与内容，拒绝将旧复核结果套到已变化的目录。
     identity = [VERSION, MODEL_SHA256, selected, scoped]
+    if rows and rows[0].get("site") in ("yongfeng", "binxin"):
+        identity.append(rows[0]["site"])
     if head:
         identity.append(head)  # 基础版沿用原指纹，旧的复核意见仍可回放。
     digest = hashlib.sha256(json.dumps(identity).encode())
@@ -190,7 +200,7 @@ def _review_decisions(rows, payload, selected, scoped, head=""):
     return batch
 
 
-def _pack(stage, root, selected, rows, scan_only, check):
+def _pack(stage, root, selected, rows, scan_only, check, dataset=DATASET):
     days = []
     for day in selected:
         check()
@@ -207,7 +217,7 @@ def _pack(stage, root, selected, rows, scan_only, check):
         days.append(stat)
         if not counts["keep"] or scan_only:
             continue
-        target = stage / day / "datasets" / DATASET
+        target = stage / day / "datasets" / dataset
         target.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             for row in daily:
@@ -251,18 +261,38 @@ def _nothing():
 
 
 def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan_only=False,
-                review=None, check=_nothing, engine=None, sources=None, interactive=False):
+                review=None, check=_nothing, engine=None, sources=None, interactive=False, site_id="shenglong"):
     """按指定日期处理，dates=None 表示显式选择根目录下所有日期。"""
     check()
     if interactive and (not scan_only or review is not None):
         raise ValueError("人工复核必须从未打包的初筛结果开始。")
     if not str(input_dir or "").strip():
-        raise ValueError("请先选择盛隆原图下载目录。")
+        raise ValueError("请先选择原图下载目录。")
+    external = site_id != "shenglong"
+    if external and not interactive:
+        raise ValueError("分类图必须先人工复核。")
+    site = {"shenglong": "盛隆", "yongfeng": "永锋", "binxin": "镔鑫"}[site_id]
     payload = _load_review(review)
     if payload is not None and dates is None:
         dates = payload["dates"]
     root, selected = _input_dirs(Path(input_dir).expanduser().resolve(), dates)
     files = _sources(root, selected, check)
+    original_count = len(files)
+    if site_id == "binxin":
+        from agent.bxsteel.screen import verified_file
+        files = [p for p in files if verified_file(p, FORM.fullmatch(p.stem))]
+    else:
+        files = [p for p in files if not (p.parent / ".briefme_meta.json").exists()]
+        if site_id == "yongfeng":
+            from agent.yongfeng.scrap_dict import DOWNLOAD_MAIN_TYPES
+            codes = {v[1] for v in DOWNLOAD_MAIN_TYPES.values()}
+            files = [p for p in files if (m := FORM.fullmatch(p.stem)) and m[2] in codes]
+        elif interactive and not sources:
+            files = [p for p in files if not ((m := FORM.fullmatch(p.stem)) and
+                     m[3] not in STATIONS and "_" not in m[2])]
+    excluded = original_count - len(files)
+    if not files:
+        raise ValueError(f"未找到可核验的{site}原图，跳过 {excluded} 张。请核对厂区目录、车次记录与图片名称。")
     if payload is not None and payload.get("scope") is not None:
         scope = payload["scope"]
         if sources is not None or not isinstance(scope, list) or not all(isinstance(s, str) for s in scope):
@@ -277,12 +307,12 @@ def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan
         if not files or len(requested) != len(files):
             raise ValueError("指定原图与当前目录不匹配，未生成分类包。")
     copies = Counter((p.parent.parent.name, p.name.casefold()) for p in files)
-    parent = Path(output_dir).expanduser().resolve() if output_dir else root / "盛隆自动筛图"
+    parent = Path(output_dir).expanduser().resolve() if output_dir else root / f"{site}自动筛图"
     rel = parent.relative_to(root) if parent.is_relative_to(root) else None
     if rel is not None and rel.parts and DAY.fullmatch(rel.parts[0]):
         raise ValueError("请将筛图输出目录放在各日期原图目录之外。")
     if parent == root:
-        parent = root / "盛隆自动筛图"
+        parent = root / f"{site}自动筛图"
     if parent.is_symlink() or (output_dir and Path(output_dir).expanduser().is_symlink()):
         raise ValueError("请使用真实的筛图输出目录。")
     check()
@@ -291,7 +321,7 @@ def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan
     requested = payload.get("head", "") if payload is not None else None
     if payload is not None and not isinstance(requested, str):
         raise ValueError("复核文件中的模型版本无效。")
-    head_id, head, head_warning = learning.select_head(requested)
+    head_id, head, head_warning = ("", None, "") if external else learning.select_head(requested)
     parent.mkdir(parents=True, exist_ok=True)
     created = datetime.now().astimezone()
     target = parent / (created.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
@@ -304,7 +334,9 @@ def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan
             check()
             uid = f"{i:06d}"
             collision = copies[(src.parent.parent.name, src.name.casefold())] > 1
-            row = _inspect(root, src, engine, collision, temp / f"{uid}.jpg", head)
+            row = _inspect(root, src, engine, collision, temp / f"{uid}.jpg", head, site_id)
+            if external:
+                row["site"] = site_id
             row["id"] = uid
             rows.append(row)
             if i == 1 or i % 10 == 0 or i == len(files):
@@ -329,6 +361,8 @@ def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan
             manifest.update(revision=feedback.revision(payload), reviewed_at=feedback.now(),
                             feedback=feedback.counts(rows))
             feedback.archive(stage, manifest, lambda r: _raw(root, root / r["path"]), check)
+        if external:
+            manifest["site"] = site_id
         if interactive:
             manifest["interactive"] = True
         encoded = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
@@ -340,16 +374,18 @@ def iter_screen(input_dir, *, dates=None, output_dir=None, model_path=None, scan
         write_review(stage / "复核.html", root, temp, manifest, check)
         check()
         stage.rename(target)
-    warning = learning.after_screen(model_path, folder=target, manifest=manifest if reviewed else None)
-    status = learning.status()
+    warning = "" if external else learning.after_screen(model_path, folder=target, manifest=manifest if reviewed else None)
+    status = {"title": "共用 v5 基础模型", "detail": f"{site}点位未单独校准，请核对入包与不入包图片"} if external else learning.status()
     counts = Counter(r["final"] for r in rows)
     packages = [str(target / d["zip"]) for d in days if d["zip"]]
     lines = [
-        f"盛隆离线筛图完成，共 {len(rows)} 张。",
+        f"{site}离线筛图完成，共 {len(rows)} 张。",
         f"{'可入包' if scan_only else '已入包'} {counts['keep']} 张，待复核 {counts['review']} 张，"
         f"不入包 {counts['drop']} 张。原图和已有压缩包均保留。",
     ]
     lines.append(f"本批使用 {learning.name(head_id)}。{status['title']}。{status['detail']}")
+    if excluded:
+        lines.append(f"已跳过 {excluded} 张来源不符或无法核验的图片，不参与复核和上传。")
     if head_warning or warning:
         lines.append(head_warning + warning)
     if reviewed:

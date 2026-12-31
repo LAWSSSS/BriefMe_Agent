@@ -13,7 +13,7 @@ def test_date_followup():
     from app import _image_date_reply, parse_shenglong_dates, _quick_prompts
     from agent.image_download_route import is_shenglong_image_download
     from datetime import date
-    cmd = _quick_prompts(date(2026, 12, 25))["盛隆钢铁"]["检判原图下载"]
+    cmd = _quick_prompts(date(2026, 12, 25))["盛隆钢铁"]["废钢检判原图采集"]
     assert cmd["下载检判原图并上传金睛"] == "下载 2026-12-24 的【盛隆】检判原图"
     for text, days in [("2026-12-18", [18]), ("2026-12-18、2026-12-20", [18, 20]),
                        ("2026-12-18 至 2026-12-20", [18, 19, 20])]:

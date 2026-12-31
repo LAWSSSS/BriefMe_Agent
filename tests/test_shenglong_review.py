@@ -59,7 +59,7 @@ def choice(review, edits=None, n=2, revision=""):
 
 def test_prompts_route_review_without_legacy_packing():
     import app
-    prompts = app._quick_prompts()["盛隆钢铁"]["检判原图下载"]
+    prompts = app._quick_prompts()["盛隆钢铁"]["废钢检判原图采集"]
     selected = [p for k, p in prompts.items() if "初筛" in k]
     assert selected == [LOCAL]
     for text in [*selected, COMBO, LOCAL, f"下载 {DAY} 的【盛隆】检判原图并自动筛图，人工审核后打包",
@@ -202,7 +202,7 @@ def web_batch(monkeypatch, tmp_path):
     import app
     monkeypatch.setattr(artifacts, "ARTIFACT_HISTORY_PATH", tmp_path / "tasks.json")
     batch, photos = setup_batch(tmp_path)
-    run = artifacts.new_run("盛隆钢铁", "检判原图下载", LOCAL)
+    run = artifacts.new_run("盛隆钢铁", "废钢检判原图采集", LOCAL)
     html = artifacts.register_artifact(
         run, batch.path.with_name("复核.html"), kind="html", source_tool="screen_shenglong_images",
         metadata={"approval": {"root": str(batch.root), "sha256": batch.sha256}},

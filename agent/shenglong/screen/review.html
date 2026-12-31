@@ -356,7 +356,7 @@ function showTraining(data){
  if(active||data.central)trainingTimer=setTimeout(refreshTraining,active?3000:12000);
 }
 async function refreshTraining(){
- if(!live)return;
+ if(!live||["binxin","yongfeng"].includes(meta.site))return;
  const seq=++trainingSeq;
  try{
   const response=await fetch(endpoint+"/training",{cache:"no-store",credentials:"same-origin"});
@@ -682,7 +682,7 @@ function confirmReview(){
  const removed=count("keep","drop"),rescued=count("drop","keep"),resolved=count("review","keep")+count("review","drop");
  const panel=make("div","feedback-box","");
  panel.append(make("b","","本次回流 · 人工改判 "+(removed+rescued)+" 张 · 待复核定稿 "+resolved+" 张"),
-              make("p","","从入包中移除 "+removed+" 张，改为入包 "+rescued+" 张。未处理的图片不作训练标签。确认后自动判断是否需要训练。"));
+              make("p","","从入包中移除 "+removed+" 张，改为入包 "+rescued+" 张。未处理的图片不作训练标签。"));
  if(!keep)panel.append(make("p","warn","不生成空 ZIP。本次定稿将作为本批最新审核结果。"));
  if(central)panel.append(make("p","","另有 "+(count("keep","keep")+count("drop","drop"))+" 张与初筛一致的人工确认。确认后将标注和对应原图同步至内网审核中心，断网时先存本机。"));
  body.append(panel);
@@ -805,8 +805,8 @@ function showResult(result){
  const f=result.feedback;
  if(f){
   const panel=make("div","feedback-box","");
-  const note=make("p","",result.warning||"正在读取训练状态…");
-  if(!result.warning)note.id="exportLearning";else note.classList.add("warn");
+  const note=make("p","",result.warning||(["binxin","yongfeng"].includes(meta.site)?"仅保存本批复核记录，不参与盛隆训练。":"正在读取训练状态…"));
+  if(!result.warning&&!["binxin","yongfeng"].includes(meta.site))note.id="exportLearning";else note.classList.add("warn");
   panel.append(make("b","","人工改判 "+(f.removed+f.rescued)+" 张 · 待复核定稿 "+f.resolved+" 张"+(f.agreed?" · 确认原判 "+f.agreed+" 张":"")));
   if(f.removed+f.rescued+f.resolved+(f.agreed||0)){
    panel.append(make("p","","原图已分组保存到上方目录的「审核回流」。移除 "+f.removed+" 张，补回 "+f.rescued+" 张。"));

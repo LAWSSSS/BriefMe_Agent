@@ -53,6 +53,12 @@ class Approval:
         self.meta = {k: data[k] for k in ("version", "batch", "days", "created", "scan_only", "scoped")}
         if "review_id" in data:
             self.meta["review_id"] = data["review_id"]
+        self.site = data.get("site", "shenglong")
+        if self.site not in ("shenglong", "yongfeng", "binxin"):
+            raise ValueError("未知钢厂")
+        self.yongfeng = self.site == "yongfeng"
+        self.dataset = "废钢分类数据集.zip" if self.yongfeng else DATASET
+        self.meta["site"] = self.site
         self.head = data.get("head", "")
         if self.head:
             self.meta["head"] = self.head
@@ -146,14 +152,15 @@ class Approval:
                 previous["upload"] = upload_report
             if sum(previous["feedback"].values()) and not (folder / feedback.FOLDER / feedback.INDEX).exists():
                 previous.pop("feedback")  # 兼容尚未补登记的历史导出
-        meta = dict(self.meta, live=True, reasons=REASONS, previous=previous, learning=learning.status())
+        meta = dict(self.meta, live=True, reasons=REASONS, previous=previous, learning=None if self.site != "shenglong" else learning.status())
         items = []
         for r in rows:
             item = {k: v for k, v in r.items() if k not in {"scores", "sha256"}}
             item["locked"] = r["reason"] in BLOCKED or bool(r.get("needs_label"))
             item["thumb"] = bool(r["sha256"] and r["reason"] not in {"decode", "unreadable", "symlink"})
             items.append(item)
-        template = Path(__file__).with_name("review.html").read_text(encoding="utf-8")
+        from .review import review_template
+        template = review_template(self.site)
         return template.replace("<!--DATA-->", _json({"items": items, "meta": meta}))
 
     def download(self, revision, key):
@@ -165,7 +172,7 @@ class Approval:
             return _plain_file(folder / name), name
         if key not in self.dates or not any(r["day"] == key and r["final"] == "keep" for r in rows):
             raise ValueError("本批没有这一天的分类包。")
-        return _plain_file(folder / key / "datasets" / DATASET), f"{key}-{DATASET}"
+        return _plain_file(folder / key / "datasets" / self.dataset), f"{key}-{self.dataset}"
 
     def _check_existing(self, folder, rows):
         # 网络重试或重复点击时复用同版输出，先核对原图和已有压缩包。
@@ -174,7 +181,7 @@ class Approval:
         for d in self._result(folder, rows)["days"]:
             day = d["date"]
             keep = [r for r in rows if r["day"] == day and r["final"] == "keep"]
-            with zipfile.ZipFile(_plain_file(folder / day / "datasets" / DATASET)) as z:
+            with zipfile.ZipFile(_plain_file(folder / day / "datasets" / self.dataset)) as z:
                 if z.namelist() != ["images/" + Path(r["path"]).name for r in keep]:
                     raise ValueError("已有分类包的内容与复核结果不符。")
                 for name, r in zip(z.namelist(), keep):
@@ -198,7 +205,7 @@ class Approval:
             _UPLOADING.add(self.path)
         try:
             self._check_existing(folder, rows)
-            yield [(folder / d["date"] / "datasets" / DATASET, d["keep"]) for d in result["days"]]
+            yield [(folder / d["date"] / "datasets" / self.dataset, d["keep"]) for d in result["days"]]
         finally:
             with _PUBLISH:
                 _UPLOADING.discard(self.path)
@@ -242,7 +249,7 @@ class Approval:
                 else:
                     stage = tmp / "result"
                     stage.mkdir()
-                    days = _pack(stage, self.root, self.dates, rows, False, _nothing)
+                    days = _pack(stage, self.root, self.dates, rows, False, _nothing, self.dataset)
                     manifest["days"] = days
                     feedback.archive(stage, manifest, lambda r: _read_checked(self.root, r))
                     _write_csv(stage, rows)
@@ -252,7 +259,7 @@ class Approval:
                 marker = tmp / "current"
                 marker.write_text(revision, encoding="ascii")
                 marker.replace(self.directory / "当前版本.txt")
-            warning = learning.after_screen(folder=target, manifest=manifest)
+            warning = "" if self.site != "shenglong" else learning.after_screen(folder=target, manifest=manifest)
             if warning:
                 result["warning"] = warning
         return result

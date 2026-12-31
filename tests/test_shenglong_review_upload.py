@@ -14,29 +14,30 @@ from test_shenglong_review import DAY, NEXT, HEADERS, choice, setup_batch, web_b
 
 
 @pytest.fixture
-def platform(tmp_path, monkeypatch):
+def platform(tmp_path, monkeypatch, request):
+    target_id = getattr(request, "param", 26999)
     monkeypatch.setattr(scrap_uploader, "UPLOAD_LOCK_PATH", tmp_path / "upload.lock")
     client = MagicMock()
     monkeypatch.setattr(review_upload, "AthenaClient", lambda: client)
     client.cfg = SimpleNamespace(
         base_url="https://pre-athena-mv.cisdigital.cn", namespace=1, username="mock", password="mock"
     )
-    client.get_dataset.return_value = {"name": "盛隆模拟分类", "id": 26999, "namespace": 1}
+    client.get_dataset.return_value = {"name": "模拟分类", "id": target_id, "namespace": 1}
     client.find_running_import_job.return_value = None
     visible, jobs, sent = set(), {}, []
 
     def names(target, date):
-        assert target == 26999
+        assert target == target_id
         return {name for name in visible if date in name}
 
     def put(signature, path):
-        assert path.name == DATASET
+        assert path.name == (DATASET if target_id in (26999, 27053) else "废钢分类数据集.zip")
         with zipfile.ZipFile(path) as z:
             assert all(Path(x).parent.as_posix() == "images" for x in z.namelist())
             sent.append({Path(x).name for x in z.namelist()})
 
     def create(target, key):
-        assert target == 26999
+        assert target == target_id
         jobs[len(sent)] = sent[-1]
         return len(sent)
 
@@ -174,3 +175,88 @@ def test_transition_instructions_only_after_download_and_other_uploads_succeed()
         assert REVIEW_COMMAND not in next_step(result | {"failed": 1})
         assert REVIEW_COMMAND not in next_step(result | {"upload_failed": True})
     assert REVIEW_COMMAND not in next_step({})
+
+
+@pytest.mark.parametrize("platform", [28434], indirect=True)
+def test_yongfeng_review_isolation_and_retry(tmp_path, monkeypatch, platform):
+    from PIL import Image
+    import app
+    from agent.image_download_route import is_yongfeng_image_download
+    from agent.shenglong import screen_route
+    from agent.shenglong.screen import learning
+    from agent.shenglong.screen.approval import Approval
+    from test_shenglong_review import model
+
+    message = app._quick_prompts()["永锋钢铁"]["废钢检判原图采集"][screen_route.REVIEW_COMMAND]
+    assert not is_yongfeng_image_download(message)
+    req = screen_route.parse_screen_request(message)
+    assert req.yongfeng and not req.download and req.interactive
+    assert screen_route.parse_screen_request(message.replace("全部日期", DAY)).dates == [DAY]
+    monkeypatch.setattr(screen_route, "ScreeningModel", model)
+    for name in ("select_head", "after_screen", "status"):
+        monkeypatch.setattr(learning, name, lambda *a, **kw: pytest.fail("不应访问盛隆学习库"))
+    for day, zh, code in [(DAY, "统料", "tongliao"), (NEXT, "轻薄料", "qingboliao")]:
+        folder = tmp_path / day / f"{day}_TEST_{zh}"
+        folder.mkdir(parents=True)
+        Image.new("RGB", (960, 540)).save(folder / f"{day.replace('-', '')}_{code}_1_1_1.jpg")
+    result = screen_route.run_screen_request(str(tmp_path), req, lambda _: None)
+    assert not result["zip_files"] and result["keep"] == result["review"] == 1
+    batch = Approval(Path(result["manifest"]), **result["approval"])
+    assert "28434" in batch.page() and "26999" not in batch.page()
+    final = batch.publish(choice(batch, {"000002": "keep"}))
+    assert not platform.client.login.called
+    request = request_for(batch, final)
+    with pytest.raises(ValueError):
+        review_upload.submit(batch, request)
+    request["target"] = 28434
+    report = review_upload.submit(batch, request)
+    assert report["ok"] and report["target"] == 28434 and len(report["days"]) == 2
+    assert review_upload.submit(batch, request)["ok"]
+    assert len(platform.sent) == 2
+
+
+@pytest.mark.parametrize("platform", [27053], indirect=True)
+def test_binxin_multilabel_screen(tmp_path, monkeypatch, platform):
+    import json
+    import app
+    from PIL import Image
+    from agent.shenglong import screen_route
+    from agent.shenglong.screen.approval import Approval
+    from agent.image_download_route import is_binxin_image_download
+    from agent.bxsteel.downloader import _write_truck_meta
+    from test_shenglong_review import model
+
+    msg = app._quick_prompts()["镔鑫钢铁"]["废钢检判原图采集"][screen_route.REVIEW_COMMAND]
+    assert not is_binxin_image_download(msg)
+    request = screen_route.parse_screen_request(msg)
+    assert request.site == "binxin" and request.interactive and not request.download
+    assert screen_route.parse_screen_request(msg.replace("全部日期", DAY+"、"+NEXT)).dates == [DAY, NEXT]
+    monkeypatch.setattr(screen_route, "ScreeningModel", model)
+    root = tmp_path / "镔鑫球机原图"
+    for day in (DAY, NEXT):
+        folder = root / day / f"{day}_TEST_重废1(80)、中废(20)"
+        folder.mkdir(parents=True)
+        (folder / ".briefme_flow").write_text("123")
+        _write_truck_meta(folder, SimpleNamespace(flow_code="123", car_number="TEST",
+                                                  materials=[("zhongfei1", 80), ("medium", 20)]))
+        if day == DAY:
+            path = folder / ".briefme_meta.json"
+            data = json.loads(path.read_bytes())
+            data.pop("site")
+            path.write_text(json.dumps(data))
+        for label in ("zhongfei1_80_medium_20", "medium_100", "tongliao"):
+            Image.new("RGB", (960, 540)).save(folder / f"{day.replace('-', '')}_{label}_2_1_1.jpg")
+    result = screen_route.run_screen_request(str(tmp_path), request, lambda _: None)
+    assert result["total"] == 2 and "跳过 4 张" in result["summary_text"]
+    review = Approval(Path(result["manifest"]), **result["approval"])
+    assert "27053" in review.page() and "26999" not in review.page()
+    final = review.publish(choice(review, {"000002": "keep"}))
+    payload = request_for(review, final)
+    for wrong in (26999, 28434, 22510):
+        with pytest.raises(ValueError):
+            review_upload.submit(review, dict(payload, target=wrong))
+    assert not platform.client.login.called
+    for _ in range(2):
+        assert review_upload.submit(review, dict(payload, target=27053))["ok"]
+    assert len(platform.sent) == 2
+    assert all("zhongfei1_80_medium_20" in name for batch in platform.sent for name in batch)

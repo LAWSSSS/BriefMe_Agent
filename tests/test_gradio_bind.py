@@ -53,9 +53,12 @@ def test_yongfeng_download_preserves_edited_preview(monkeypatch):
     ui = app.build_ui()
     dep = next(item for item in ui.config["dependencies"] if item["api_name"] == "_fill_message")
     fill_command = ui.fns[dep["id"]].fn
-    project, business = "永锋钢铁", "检判原图下载与上传"
+    project, business = "永锋钢铁", "废钢检判原图采集"
     shortcuts = app._quick_prompts()[project][business]
-    choice, = shortcuts
+    choice, review = shortcuts
     assert choice == "下载检判原图并上传金睛"
+    assert review == "本地初筛、复核并上传分类图"
+    local = "初筛 2026-12-01 的【永锋】检判原图并打开人工复核页"
+    assert fill_command(local, project, business, review)[0] == local
     edited = "下载 2026-12-01、2026-12-03 的【永锋】检判原图并上传金睛"
     assert fill_command(edited, project, business, choice)[0] == edited
